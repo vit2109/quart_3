@@ -1,6 +1,7 @@
 """REST-эндпоинты интерактивного просмотра и выгрузки данных."""
 
 import asyncio
+from urllib.parse import quote
 from typing import Any, Dict, List, Optional
 
 from fastapi import APIRouter, HTTPException, Query
@@ -133,7 +134,12 @@ async def download_dataset(
         return Response(
             content=content,
             media_type=media_type,
-            headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+            headers={
+                "Content-Disposition": (
+                    f'attachment; filename="export_{dataset_id}.{format}"; '
+                    f"filename*=UTF-8''{quote(filename, safe='')}"
+                ),
+            },
         )
     except AppException:
         raise

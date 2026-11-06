@@ -10,7 +10,7 @@ import {
 } from "./filters.js";
 import {
   classifyReportSection,
-  destroyQuartCharts,
+  releaseResultResources,
   initPaginatedTables,
   loadChartJs,
   renderCollapsibleSection,
@@ -84,7 +84,7 @@ export function renderReportFieldPickers(columns) {
 }
 
 export function renderReportTables(el, report) {
-  destroyQuartCharts();
+  releaseResultResources(el);
 
   state.currentReportId = report?.id ?? null;
   const toolbar = $("#reportToolbar");
@@ -300,6 +300,22 @@ export function setupReports(deps = {}) {
 }
 
 function setupReportsPanel({ listHasRows, setupFilterList }) {
+  let reportRequestVersion = 0;
+  let reportBusy = false;
+  let schedulePayload = null;
+  const scheduleModal = $("#scheduleReportModal");
+  const scheduleForm = $("#scheduleReportForm");
+  document.addEventListener("quart:dataset-changed", () => {
+    reportRequestVersion += 1;
+    reportBusy = false;
+    const submit = $('#reportForm button[type="submit"]');
+    if (submit) submit.disabled = false;
+    state.currentReportId = null;
+    if ($("#reportToolbar")) $("#reportToolbar").hidden = true;
+    setResultMessage($("#reportOutput"), "Сформируйте отчёт для выбранного набора или откройте отчёт из истории.");
+    scheduleModal?.close();
+    schedulePayload = null;
+  });
 
   const reportTemplates = [
     {
@@ -372,50 +388,80 @@ function setupReportsPanel({ listHasRows, setupFilterList }) {
     };
   }
 
-  $("#scheduleReportBtn")?.addEventListener("click", async () => {
+  const syncScheduleFields = () => {
+    const custom = $("#scheduleFrequency")?.value === "custom";
+    $("#scheduleTimeField").hidden = custom;
+    $("#scheduleCronField").hidden = !custom;
+    scheduleForm.elements.time.required = !custom;
+    scheduleForm.elements.cron.required = custom;
+  };
+  $("#scheduleFrequency")?.addEventListener("change", syncScheduleFields);
+  for (const selector of ["#closeScheduleModal", "#cancelScheduleModal"]) {
+    $(selector)?.addEventListener("click", () => scheduleModal?.close());
+  }
+  $("#scheduleReportBtn")?.addEventListener("click", () => {
     try {
-      const payload = buildReportPayloadFromForm();
-      const name = prompt("Название расписания:", `Отчёт #${payload.dataset_id} daily`);
-      if (!name?.trim()) return;
-      const cron = prompt("Cron (min hour day month dow, UTC):", "0 8 * * *");
-      if (!cron?.trim()) return;
-      const webhook = prompt("Webhook URL (опционально, Enter — пропустить):", "")?.trim();
+      schedulePayload = buildReportPayloadFromForm();
+      scheduleForm.reset();
+      scheduleForm.elements.name.value = `Отчёт #${schedulePayload.dataset_id}`;
+      $("#scheduleReportError").hidden = true;
+      syncScheduleFields();
+      scheduleModal.showModal();
+    } catch (err) { toast(err.message, true); }
+  });
+  scheduleForm?.addEventListener("submit", async (event) => {
+    event.preventDefault();
+    const error = $("#scheduleReportError");
+    const button = scheduleForm.querySelector('button[type="submit"]');
+    error.hidden = true;
+    const revision = state.datasetRevision;
+    button.disabled = true;
+    try {
+      if (!schedulePayload || schedulePayload.dataset_id !== state.selectedDatasetId) {
+        throw new Error("Набор данных изменился. Откройте форму расписания заново.");
+      }
+      const fd = new FormData(scheduleForm);
+      const frequency = fd.get("frequency");
+      const [hour, minute] = String(fd.get("time")).split(":").map(Number);
+      const cron = frequency === "custom" ? String(fd.get("cron")).trim()
+        : `${minute} ${hour} * * ${frequency === "weekdays" ? "mon-fri" : "*"}`;
       await api("/jobs/schedules", {
         method: "POST",
         json: {
-          name: name.trim(),
+          name: String(fd.get("name")).trim(),
           job_type: "report_generate",
-          cron: cron.trim(),
-          payload,
-          webhook_url: webhook || null,
+          cron,
+          payload: schedulePayload,
+          webhook_url: String(fd.get("webhook") || "").trim() || null,
         },
       });
-      toast("Расписание создано");
+      if (revision === state.datasetRevision) {
+        scheduleModal.close();
+        toast("Расписание создано (UTC)");
+      }
     } catch (err) {
-      toast(err.message, true);
+      if (revision !== state.datasetRevision) return;
+      error.textContent = err.message;
+      error.hidden = false;
+    } finally {
+      button.disabled = false;
     }
   });
 
   $("#reportForm").addEventListener("submit", async (e) => {
     e.preventDefault();
-    const fd = new FormData(e.target);
-    const groupBy = $$('#reportGroupPicker input[name="group_by"]:checked').map((el) => el.value);
-    const metrics = $$('#reportMetricPicker input[name="metric"]:checked').map((el) => el.value);
-    const chartTypes = $$('#reportChartTypes input[name="chart_type"]:checked').map((el) => el.value);
-    const body = {
-      dataset_id: ensureActiveDataset(),
-      report_type: String(fd.get("report_type") || "summary"),
-      group_by: groupBy,
-      metrics,
-      top_n: Number(fd.get("top_n") || 10),
-      chart_types: chartTypes,
-      chart_metric: String(fd.get("chart_metric") || "") || null,
-      filters: collectFiltersFromList("#reportFilterList"),
-    };
+    if (reportBusy) return;
+    let body;
+    try { body = buildReportPayloadFromForm(); } catch (err) { toast(err.message, true); return; }
+    const version = ++reportRequestVersion;
+    reportBusy = true;
+    const submit = e.target.querySelector('button[type="submit"]');
+    submit.disabled = true;
     const out = $("#reportOutput");
     setResultMessage(out, "Генерация отчёта с группировкой и графиками…");
     try {
       const data = await api(`/reports/generate`, { method: "POST", json: body });
+      if (version !== reportRequestVersion) return;
       saveFilters("report");
       const report = data?.data || data;
       renderReportTables(out, report);
@@ -424,8 +470,14 @@ function setupReportsPanel({ listHasRows, setupFilterList }) {
       if (history) history.open = true;
       await loadReports();
     } catch (err) {
+      if (version !== reportRequestVersion) return;
       setResultMessage(out, err.message, true);
       toast(err.message, true);
+    } finally {
+      if (version === reportRequestVersion) {
+        reportBusy = false;
+        submit.disabled = false;
+      }
     }
   });
 
@@ -493,13 +545,19 @@ function setupReportsPanel({ listHasRows, setupFilterList }) {
 
     const btn = e.target.closest("[data-report]");
     if (!btn) return;
+    const version = ++reportRequestVersion;
+    reportBusy = false;
+    const generate = $('#reportForm button[type="submit"]');
+    if (generate) generate.disabled = false;
     const out = $("#reportOutput");
     setResultMessage(out, "Загрузка отчёта…");
     try {
       const data = await api(`/reports/${btn.dataset.report}`);
+      if (version !== reportRequestVersion) return;
       renderReportTables(out, data?.data || data);
       await loadReports();
     } catch (err) {
+      if (version !== reportRequestVersion) return;
       setResultMessage(out, err.message, true);
       toast(err.message, true);
     }

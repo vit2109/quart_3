@@ -335,6 +335,8 @@ export function restoreFilters(context, emptyHint, listHasRows) {
   const listSelector = filterListSelector(context);
   const list = listSelector ? $(listSelector) : null;
   if (!key || !list) return;
+  clearTimeout(list._filterSaveT);
+  list.innerHTML = `<p class="column-picker-empty">${escapeHtml(emptyHint)}</p>`;
   const raw = localStorage.getItem(key);
   if (!raw) return;
   let data;
@@ -347,6 +349,7 @@ export function restoreFilters(context, emptyHint, listHasRows) {
   if (!rows.length) return;
   list.innerHTML = "";
   rows.forEach((r) => {
+    if (!state.columns.some((c) => c.name === r.column)) return;
     list.insertAdjacentHTML("beforeend", createDataFilterRow());
     const rowEl = list.lastElementChild;
     const colSel = rowEl.querySelector('[name="filter_column"]');
@@ -410,6 +413,12 @@ export function setupFilterList(listSelector, addButtonSelector, emptyHint, cont
   const list = $(listSelector);
   const addBtn = $(addButtonSelector);
   if (!list || !addBtn) return;
+  document.addEventListener("quart:dataset-changed", () => {
+    clearTimeout(list._filterSaveT);
+    clearTimeout(filterSuggestTimer);
+    list.innerHTML = `<p class="column-picker-empty">${escapeHtml(emptyHint)}</p>`;
+    updateActiveFilterBadge();
+  });
 
   addBtn.addEventListener("click", () => {
     const empty = list.querySelector(".column-picker-empty");

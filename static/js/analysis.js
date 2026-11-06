@@ -23,7 +23,7 @@ import {
 } from "./filters.js";
 import {
   renderCollapsibleSection,
-  destroyQuartCharts,
+  releaseResultResources,
   renderTableBlock,
   setResultMessage,
   initPaginatedTables,
@@ -31,6 +31,7 @@ import {
 import { selectedColumns } from "./datasets-ui.js";
 import { renderReportTables, loadReports as loadReportsDefault } from "./reports.js";
 import { initHelpModal } from "./help-modal.js";
+import { setupAnalysisWorkflow } from "./analysis-workflow.js";
 
 export async function loadAiModels() {
   const select = $("#aiModelSelect");
@@ -65,7 +66,8 @@ export async function loadAiModels() {
 }
 
 export function renderAnalysisResult(el, payload) {
-  destroyQuartCharts();
+  document.dispatchEvent(new CustomEvent("quart:analysis-result"));
+  releaseResultResources(el);
 
   const data = payload?.data || payload;
   if (!data || typeof data !== "object") {
@@ -400,6 +402,7 @@ export function setupMethodOptions() {
     if (method === "ai") loadAiModels();
     $$("#analysisMethodGroups .method-chip").forEach((btn) => {
       btn.classList.toggle("is-active", btn.dataset.method === method);
+      btn.setAttribute("aria-pressed", String(btn.dataset.method === method));
     });
   };
 
@@ -425,15 +428,18 @@ export function setupMethodOptions() {
   sync();
 }
 
-export async function runAnalysis(form) {
+export async function runAnalysis(form, { signal } = {}) {
   const fd = new FormData(form);
   const datasetId = ensureActiveDataset();
+  if (state.columnsLoading || state.columnsDatasetId !== datasetId) {
+    throw new Error("Колонки выбранного набора ещё не загружены. Дождитесь загрузки или обновите список данных.");
+  }
   const method = fd.get("method");
   const columns = selectedColumns();
   const filters = analysisFiltersPayload();
 
   let path = "";
-  let options = { method: "POST" };
+  let options = { method: "POST", signal };
 
   switch (method) {
     case "explore": {
@@ -639,14 +645,16 @@ export function createKpiAggRow() {
     </div>`;
 }
 
-export async function pollAiJob(jobId, outEl) {
+export async function pollAiJob(jobId, outEl, { signal, isCurrent = () => true } = {}) {
   const start = Date.now();
   const maxWaitMs = 900000;
   for (;;) {
-    const resp = await api(`/jobs/runs/${encodeURIComponent(jobId)}`, { timeoutMs: 60000 });
+    if (signal?.aborted || !isCurrent()) throw new DOMException("Ожидание отменено", "AbortError");
+    const resp = await api(`/jobs/runs/${encodeURIComponent(jobId)}`, { timeoutMs: 60000, signal });
+    if (!isCurrent()) throw new DOMException("Ожидание отменено", "AbortError");
     const run = resp?.data || {};
     const elapsed = Math.floor((Date.now() - start) / 1000);
-    if (run.status === "queued") {
+    if (run.status === "queued" || run.status === "pending") {
       setResultMessage(
         outEl,
         `AI-анализ поставлен в очередь… ${elapsed} с. Первая загрузка модели может занять 1–3 мин.`
@@ -654,7 +662,7 @@ export async function pollAiJob(jobId, outEl) {
     } else if (run.status === "running") {
       setResultMessage(
         outEl,
-        `AI-анализ выполняется (модель + генерация)… ${elapsed} с. Не закрывайте вкладку.`
+        `AI-анализ выполняется (модель + генерация)… ${elapsed} с.`
       );
     } else if (run.status === "completed") {
       return run.result || {};
@@ -710,10 +718,39 @@ export function setupAnalysis(deps = {}) {
 
 function setupAnalysisPanel({ loadReports, listHasRows, setupFilterList }) {
   initHelpModal();
+  setupAnalysisWorkflow();
+  let activeRequest = null;
+  const submit = $("#analysisSubmitBtn");
+  const out = $("#analysisOutput");
+  const setBusy = (busy) => {
+    if (submit) {
+      submit.disabled = busy;
+      submit.textContent = busy ? "Расчёт…" : "Рассчитать";
+    }
+    $("#analysisForm")?.setAttribute("aria-busy", String(busy));
+  };
+  document.addEventListener("quart:dataset-changed", () => {
+    activeRequest?.abort();
+    activeRequest = null;
+    setBusy(false);
+    setResultMessage(out, "Выбран другой набор. Настройте и выполните анализ.");
+    if ($("#analysisResultContext")) $("#analysisResultContext").textContent = "";
+    for (const selector of ["#analysisAggList", "#analysisKpiAggList"]) {
+      const list = $(selector);
+      if (list) list.innerHTML = `<p class="column-picker-empty">Добавьте поле и тип агрегации</p>`;
+    }
+  });
 
   $("#analysisForm").addEventListener("submit", async (e) => {
     e.preventDefault();
-    const out = $("#analysisOutput");
+    if (activeRequest) return;
+    const request = new AbortController();
+    activeRequest = request;
+    const revision = state.datasetRevision;
+    const datasetId = state.selectedDatasetId;
+    const isCurrent = () => activeRequest === request && revision === state.datasetRevision;
+    setBusy(true);
+    document.dispatchEvent(new CustomEvent("quart:analysis-result"));
     setResultMessage(out, "Выполнение…");
     try {
       const fd = new FormData(e.target);
@@ -726,20 +763,31 @@ function setupAnalysisPanel({ loadReports, listHasRows, setupFilterList }) {
             : "NL-запрос: LLM строит план и выполняет Polars-запрос…"
         );
       }
-      const data = await runAnalysis(e.target);
+      const data = await runAnalysis(e.target, { signal: request.signal });
+      if (!isCurrent()) return;
       saveFilters("analysis");
       if (method === "ai" && data?.data?.job_id) {
-        const result = await pollAiJob(data.data.job_id, out);
+        const result = await pollAiJob(data.data.job_id, out, { signal: request.signal, isCurrent });
+        if (!isCurrent()) return;
         renderAnalysisResult(out, { data: result });
         if (result?.report_id) await loadReports();
       } else {
         renderAnalysisResult(out, data);
         if (data?.data?.report_id) await loadReports();
       }
+      if (!isCurrent()) return;
+      const context = $("#analysisResultContext");
+      if (context) context.textContent = `Набор #${datasetId} · ${new Date().toLocaleString("ru-RU")}`;
       toast("Анализ завершён");
     } catch (err) {
+      if (!isCurrent() || request.signal.aborted) return;
       setResultMessage(out, err.message, true);
       toast(err.message, true);
+    } finally {
+      if (isCurrent()) {
+        activeRequest = null;
+        setBusy(false);
+      }
     }
   });
 

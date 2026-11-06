@@ -34,8 +34,6 @@ def get_or_query(
     now = time.monotonic()
     key = _cache_key(dataset_id, column, path_key)
 
-    total_unique = int(df[column].drop_nulls().n_unique())
-
     if not q_norm:
         with _lock:
             entry = _cache.get(key)
@@ -43,6 +41,7 @@ def get_or_query(
                 cached_values, cached_total = entry[1], entry[2]
                 return cached_values[:limit], cached_total, True
 
+    total_unique = int(df[column].drop_nulls().n_unique())
     values = _query_values(df, column, q_norm, limit)
 
     if not q_norm:

@@ -107,7 +107,10 @@ async def patch_schedule(
     """Включить/выключить расписание."""
     if body.enabled is None:
         raise HTTPException(status_code=400, detail="enabled is required")
-    schedule = await _service.toggle_schedule(schedule_id, body.enabled)
+    try:
+        schedule = await _service.toggle_schedule(schedule_id, body.enabled)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
     if not schedule:
         raise HTTPException(status_code=404, detail="Schedule not found")
     return {"status": "success", "data": schedule}

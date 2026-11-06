@@ -56,6 +56,8 @@ import {
   setupReports,
 } from "./reports.js";
 
+let exportRequest = null;
+
 function setupNavigation() {
   $$("[data-panel]").forEach((el) => {
     el.addEventListener("click", () => showPanel(el.dataset.panel));
@@ -97,7 +99,7 @@ function bindExportColumnsLoaded() {
   document.addEventListener("quart:columns-loaded", (e) => {
     const columns = e.detail.columns || [];
     renderExportPickers(columns);
-    restoreAllSavedFilters();
+    if (e.detail.ready !== false) restoreAllSavedFilters();
   });
 }
 
@@ -277,15 +279,30 @@ function renderExportResult(data) {
 
 async function runExportQuery(offset = 0) {
   const datasetId = ensureActiveDataset();
+  if (state.columnsLoading || state.columnsDatasetId !== datasetId) {
+    throw new Error("Дождитесь загрузки колонок выбранного набора");
+  }
+  exportRequest?.abort();
+  const request = new AbortController();
+  exportRequest = request;
+  const revision = state.datasetRevision;
   const payload = buildExportPayload(offset);
   if (payload.mode === "grouped" && !payload.group_by.length) {
     throw new Error("В режиме группировки выберите хотя бы одно поле");
   }
   const out = $("#exportOutput");
   setResultMessage(out, "Загрузка данных…");
-  const res = await api(`/export/query/${datasetId}`, { method: "POST", json: payload });
-  renderExportResult(res?.data || res);
-  return res?.data || res;
+  try {
+    const res = await api(`/export/query/${datasetId}`, { method: "POST", json: payload, signal: request.signal });
+    if (exportRequest !== request || revision !== state.datasetRevision) return null;
+    renderExportResult(res?.data || res);
+    return res?.data || res;
+  } catch (error) {
+    if (request.signal.aborted || revision !== state.datasetRevision) return null;
+    throw error;
+  } finally {
+    if (exportRequest === request) exportRequest = null;
+  }
 }
 
 async function downloadExportFile(format) {
@@ -297,8 +314,8 @@ async function downloadExportFile(format) {
     return;
   }
   const payload = buildExportPayload(0);
-  payload.limit = 100000;
-  payload.offset = 0;
+  delete payload.limit;
+  delete payload.offset;
   const url = `${API}/export/download/${datasetId}?format=${encodeURIComponent(format)}`;
   const headers = { "Content-Type": "application/json" };
   if (state.token) headers.Authorization = `Bearer ${state.token}`;
@@ -317,7 +334,8 @@ async function downloadExportFile(format) {
     const blob = await res.blob();
     const disposition = res.headers.get("Content-Disposition") || "";
     const match = disposition.match(/filename="([^"]+)"/);
-    const filename = match?.[1] || `export_${datasetId}.${format}`;
+    const utf8Match = disposition.match(/filename\*=UTF-8''([^;]+)/i);
+    const filename = utf8Match ? decodeURIComponent(utf8Match[1]) : match?.[1] || `export_${datasetId}.${format}`;
     const a = document.createElement("a");
     a.href = URL.createObjectURL(blob);
     a.download = filename;
@@ -382,7 +400,8 @@ function setupExport() {
     e.preventDefault();
     state.exportOffset = 0;
     try {
-      await runExportQuery(0);
+      const result = await runExportQuery(0);
+      if (!result) return;
       saveFilters("export");
       toast("Данные загружены");
     } catch (err) {
@@ -420,6 +439,20 @@ function setupExport() {
 
 
 function init() {
+  document.addEventListener("quart:dataset-changed", () => {
+    exportRequest?.abort();
+    exportRequest = null;
+    state.exportOffset = 0;
+    state.exportTotal = 0;
+    for (const selector of ["#exportMeta", "#exportPagination"]) {
+      if ($(selector)) $(selector).hidden = true;
+    }
+    for (const selector of ["#exportAggList"]) {
+      if ($(selector)) $(selector).innerHTML = `<p class="column-picker-empty">Добавьте поле и тип агрегации</p>`;
+    }
+    setResultMessage($("#exportOutput"), "Настройте выборку для выбранного набора.");
+    setResultMessage($("#etlOutput"), "Выберите параметры подготовки данных.");
+  });
   window.__quart = {
     api,
     toast,

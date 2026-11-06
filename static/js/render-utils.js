@@ -18,15 +18,24 @@ export function loadChartJs() {
   return loadChartJs._promise;
 }
 
-export function destroyQuartCharts() {
+export function destroyQuartCharts(root = null) {
   (window.__quartCharts || []).forEach((c) => {
+    if (root && c.canvas && !root.contains(c.canvas)) return;
     try {
       c.destroy();
     } catch (_) {
       /* ignore */
     }
   });
-  window.__quartCharts = [];
+  window.__quartCharts = (window.__quartCharts || []).filter((c) => c.canvas);
+}
+
+export function releaseResultResources(root) {
+  if (!root) return;
+  destroyQuartCharts(root);
+  root.querySelectorAll("table[data-table-id]").forEach((table) => {
+    TABLE_STORE.delete(table.dataset.tableId);
+  });
 }
 
 /**
@@ -89,6 +98,7 @@ export function classifyReportSection(title) {
 
 export function setResultMessage(el, message, isError = false) {
   if (!el) return;
+  releaseResultResources(el);
   el.innerHTML = `<p class="${isError ? "result-error" : "result-placeholder"}">${escapeHtml(message)}</p>`;
 }
 
@@ -228,11 +238,20 @@ export function renderTableBlock(title, columns, rows, options = {}) {
 }
 
 export function renderQualityResult(el, payload) {
-  const data = payload?.data || {};
+  const data = payload?.data || payload || {};
+  const percent = (value) => value == null ? "—" : `${Math.round(value * 1000) / 10}%`;
   const rows = [
-    { Показатель: "Completeness", Значение: data.completeness },
-    { Показатель: "Validity", Значение: data.validity },
-    { Показатель: "Consistency", Значение: data.consistency },
+    { Показатель: "Строк", Значение: data.rows },
+    { Показатель: "Колонок", Значение: data.columns },
+    { Показатель: "Заполненность", Значение: percent(data.completeness) },
+    { Показатель: "Уникальность строк", Значение: percent(data.uniqueness) },
+    { Показатель: "Дубликаты строк", Значение: data.duplicate_rows },
   ];
-  if (el) el.innerHTML = renderTableBlock("Качество данных", ["Показатель", "Значение"], rows);
+  if (el) {
+    releaseResultResources(el);
+    el.innerHTML = renderTableBlock("Качество данных", ["Показатель", "Значение"], rows)
+      + ((data.issues || []).length
+        ? `<ul class="passport-insights">${data.issues.map((issue) => `<li>${escapeHtml(issue.message)}</li>`).join("")}</ul>`
+        : "");
+  }
 }

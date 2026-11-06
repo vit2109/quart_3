@@ -37,3 +37,14 @@ async def test_sql_rejects_drop(dataset_id):
             "DROP TABLE ds",
             [{"alias": "ds", "dataset_id": dataset_id}],
         )
+
+
+@pytest.mark.asyncio
+async def test_sql_preserves_total_when_preview_is_truncated(dataset_id):
+    result = await SqlQueryService().execute(
+        "SELECT * FROM ds", [{"alias": "ds", "dataset_id": dataset_id}], limit=2,
+    )
+    assert result["returned_rows"] == 2
+    assert result["total_rows"] == result["result_total_rows"] == 4
+    assert result["result_truncated"] is True
+    assert "2 из 4" in result["result_warning"]

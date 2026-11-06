@@ -77,6 +77,7 @@ class Settings(BaseSettings):
     USER_DATA_DIR: str = "./data"
     MAX_UPLOAD_SIZE: int = 104857600  # 100MB
     DATAFRAME_CACHE_TTL: int = 600  # секунд
+    DATAFRAME_CACHE_MAX_MB: int = 256  # суммарный бюджет DataFrame; 0 отключает кэш
 
     # Dev server: reload только .py; data-директории исключены (см. main.py)
     UVICORN_RELOAD: bool = False

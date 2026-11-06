@@ -78,7 +78,8 @@ class SqlQueryService:
         except Exception as exc:
             raise ValidationError(f"SQL execution failed: {exc}") from exc
 
-        if result.height > limit:
+        total_rows = result.height
+        if total_rows > limit:
             result = result.head(limit)
 
         rows = [{k: _to_py(v) for k, v in row.items()} for row in result.to_dicts()]
@@ -88,5 +89,11 @@ class SqlQueryService:
             "columns": list(result.columns),
             "rows": rows,
             "returned_rows": len(rows),
-            "total_rows": result.height,
+            "total_rows": total_rows,
+            "result_truncated": total_rows > len(rows),
+            "result_total_rows": total_rows,
+            "result_warning": (
+                f"Показано {len(rows)} из {total_rows} строк результата SQL. Уточните запрос для полной выборки."
+                if total_rows > len(rows) else None
+            ),
         }

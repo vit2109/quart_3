@@ -45,6 +45,7 @@ for package in (
     "safetensors",
     "fastexcel",
     "reportlab",
+    "xlsxwriter",
 ):
     collect_package(package)
 

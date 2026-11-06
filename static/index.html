@@ -87,13 +87,6 @@
       <p class="drawer-note">Учётные записи создаёт администратор. При первом запуске доступен вход admin / analyst (см. документацию).</p>
     </aside>
 
-    <nav class="workflow-strip" aria-label="Пайплайн аналитики">
-      <button type="button" class="workflow-step" data-panel="datasets"><span>1</span> Данные</button>
-      <button type="button" class="workflow-step" data-panel="analysis"><span>2</span> Анализ</button>
-      <button type="button" class="workflow-step" data-panel="reports"><span>3</span> Отчёты</button>
-      <button type="button" class="workflow-step" data-panel="knowledge"><span>4</span> База знаний</button>
-    </nav>
-
     <div class="workspace">
       <!-- Datasets -->
       <section class="panel is-active" id="panel-datasets" aria-labelledby="datasets-heading">
@@ -315,8 +308,14 @@
           <p class="active-dataset-bar">Активный набор: <strong class="active-dataset-label">—</strong></p>
           <input type="hidden" name="dataset_id" id="analysisDatasetId" value="1" />
           <input type="hidden" name="method" id="analysisMethod" value="explore" />
+          <nav class="analysis-steps" aria-label="Этапы анализа">
+            <button type="button" data-analysis-go="1" aria-current="step">1. Задача</button>
+            <button type="button" data-analysis-go="2">2. Параметры</button>
+            <button type="button" data-analysis-go="3" disabled>3. Результат</button>
+          </nav>
+          <section data-analysis-stage="1" aria-label="Выбор задачи">
           <p class="analysis-help-bar">Выберите метод анализа. Нажмите <span class="help-btn help-btn-inline" aria-hidden="true">?</span> для развёрнутой справки.</p>
-          <div class="method-groups" id="analysisMethodGroups" role="tablist" aria-label="Задача анализа">
+          <div class="method-groups" id="analysisMethodGroups" role="group" aria-label="Задача анализа">
             <div class="method-group">
               <span class="method-group-label">Обзор</span>
               <div class="method-chips">
@@ -350,6 +349,10 @@
               </div>
             </div>
           </div>
+          <div class="actions-row"><button type="button" class="btn btn-primary" data-analysis-go="2">Настроить анализ →</button></div>
+          </section>
+          <section data-analysis-stage="2" aria-label="Параметры анализа" hidden>
+          <p class="analysis-task-label" id="analysisTaskLabel"></p>
           <div class="method-options" id="methodOptions">
             <div id="opt-filters" hidden>
               <div class="export-block">
@@ -667,13 +670,21 @@
           </div>
 
           <div class="actions-row">
-            <button type="submit" class="btn btn-primary" id="analysisSubmitBtn">Выполнить</button>
+            <button type="button" class="btn btn-secondary" data-analysis-go="1">← Выбрать задачу</button>
+            <button type="submit" class="btn btn-primary" id="analysisSubmitBtn">Рассчитать</button>
           </div>
+          </section>
         </form>
 
+        <section data-analysis-stage="3" aria-label="Результат анализа" hidden>
+        <div class="analysis-result-toolbar">
+          <p class="meta" id="analysisResultContext"></p>
+          <button type="button" class="btn btn-secondary" data-analysis-go="2">Изменить параметры</button>
+        </div>
         <div class="result-panel" id="analysisOutput" aria-live="polite">
           <p class="result-placeholder">Выберите метод и запустите анализ.</p>
         </div>
+        </section>
       </section>
 
       <!-- Reports -->
@@ -760,9 +771,24 @@
 
           <div class="actions-row">
             <button type="submit" class="btn btn-primary">Сгенерировать</button>
-            <button type="button" class="btn btn-secondary" id="scheduleReportBtn">Запланировать (cron)</button>
+            <button type="button" class="btn btn-secondary" id="scheduleReportBtn">Запланировать</button>
           </div>
         </form>
+
+        <dialog class="modal" id="scheduleReportModal" aria-labelledby="scheduleReportHeading">
+          <form id="scheduleReportForm" class="stack-form">
+            <div class="drawer-head"><h3 id="scheduleReportHeading">Расписание отчёта</h3><button type="button" class="icon-btn" id="closeScheduleModal" aria-label="Закрыть">×</button></div>
+            <p class="hint">Будут сохранены текущий набор, фильтры, метрики и настройки графиков.</p>
+            <label><span>Название</span><input type="text" name="name" required maxlength="200" /></label>
+            <label><span>Повторять</span><select name="frequency" id="scheduleFrequency"><option value="daily">Ежедневно</option><option value="weekdays">По рабочим дням (пн–пт)</option><option value="custom">Своё cron-выражение</option></select></label>
+            <label id="scheduleTimeField"><span>Время (UTC)</span><input type="time" name="time" value="08:00" required /></label>
+            <label id="scheduleCronField" hidden><span>Cron (минута час день месяц день недели, UTC)</span><input type="text" name="cron" value="0 8 * * *" /></label>
+            <p class="hint">Расписание использует UTC: например, 08:00 UTC соответствует 11:00 по Москве.</p>
+            <label><span>Webhook для уведомления (необязательно)</span><input type="url" name="webhook" placeholder="https://example.org/hook" /></label>
+            <p class="result-error" id="scheduleReportError" role="alert" hidden></p>
+            <div class="actions-row"><button type="submit" class="btn btn-primary">Создать расписание</button><button type="button" class="btn btn-secondary" id="cancelScheduleModal">Отмена</button></div>
+          </form>
+        </dialog>
 
         <details class="collapsible-section report-history-section" id="reportHistorySection">
           <summary>

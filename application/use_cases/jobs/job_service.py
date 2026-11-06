@@ -48,12 +48,21 @@ class JobService:
         cron: str,
         webhook_url: Optional[str] = None,
     ) -> Dict[str, Any]:
-        schedule = job_store.create_schedule(
-            name, job_type, payload, cron, webhook_url=webhook_url
-        )
-        from core.scheduler import register_schedule
+        from core.scheduler import _parse_cron, register_schedule
 
-        register_schedule(schedule)
+        if job_type not in self._handlers:
+            raise ValueError(f"Unknown job type: {job_type}")
+        if not name.strip():
+            raise ValueError("Укажите название расписания")
+        _parse_cron(cron)
+        schedule = job_store.create_schedule(
+            name.strip(), job_type, payload, cron.strip(), webhook_url=webhook_url
+        )
+        try:
+            register_schedule(schedule, strict=True)
+        except Exception:
+            job_store.delete_schedule(schedule["id"])
+            raise
         await self._mirror_schedule_to_pg(schedule)
         return schedule
 
@@ -69,15 +78,20 @@ class JobService:
         return True
 
     async def toggle_schedule(self, schedule_id: int, enabled: bool) -> Optional[Dict[str, Any]]:
-        from core.scheduler import register_schedule, unregister_schedule
+        from core.scheduler import _parse_cron, register_schedule, unregister_schedule
 
-        schedule = job_store.update_schedule(schedule_id, enabled=enabled)
+        schedule = job_store.get_schedule(schedule_id)
         if not schedule:
             return None
         if enabled:
-            register_schedule(schedule)
+            if schedule["job_type"] not in self._handlers:
+                raise ValueError(f"Unknown job type: {schedule['job_type']}")
+            _parse_cron(schedule["cron"])
+            register_schedule({**schedule, "enabled": True}, strict=True)
         else:
             unregister_schedule(schedule_id)
+        schedule = job_store.update_schedule(schedule_id, enabled=enabled)
+        await self._mirror_schedule_to_pg(schedule)
         return schedule
 
     async def _execute(self, run_id: str, job_type: str, payload: Dict[str, Any]) -> None:
@@ -189,7 +203,7 @@ class JobService:
                     last_run_at=schedule.get("last_run_at"),
                     created_at=schedule.get("created_at"),
                 )
-                session.merge(record)
+                await session.merge(record)
                 await session.commit()
         except Exception as exc:
             logger.debug("PG mirror schedule skipped: %s", exc)
@@ -205,6 +219,7 @@ async def _handle_report_generate(payload: Dict[str, Any]) -> Dict[str, Any]:
         metrics=payload.get("metrics") or [],
         top_n=int(payload.get("top_n", 10)),
         chart_types=payload.get("chart_types") or ["bar"],
+        chart_metric=payload.get("chart_metric"),
         filters=payload.get("filters") or [],
     )
     return {"report_id": record.get("id"), "name": record.get("name")}

@@ -1,7 +1,7 @@
 [project]
 name = "quart-2-01"
-version = "0.1.0"
-description = "Add your description here"
+version = "0.2.0"
+description = "Локальная система подготовки данных, аналитики и отчётов"
 readme = "README.md"
 requires-python = ">=3.14"
 dependencies = [
@@ -30,6 +30,7 @@ dependencies = [
     "python-docx>=1.2.0",
     "reportlab>=4.2.0",
     "apscheduler>=3.10.4",
+    "xlsxwriter>=3.2.0",
 ]
 
 [project.optional-dependencies]

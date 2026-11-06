@@ -41,3 +41,35 @@ async def test_process_creates_new_dataset(dataset_id):
     )
     assert result["rows_after"] == 4
     assert result["new_dataset"]["id"] != dataset_id
+
+
+@pytest.mark.asyncio
+async def test_preview_matches_cells_by_source_row(tmp_path, monkeypatch):
+    monkeypatch.setattr(settings, "UPLOAD_DIR", str(tmp_path))
+    record = dataset_store.save_dataset(
+        original_filename="rows.csv", content=b"id,name,value\n1,First,\n2,  SECOND ,20\n3,Third,30\n",
+    )
+    preview = await ETLService().preview(record["id"], {"remove_duplicates": False})
+    assert preview["rows_removed"] == 1
+    assert preview["sample_removed_rows"][0]["row"] == 1
+    assert preview["sample_changes"] == [
+        {"row": 2, "column": "name", "before": "  SECOND ", "after": "second"},
+        {"row": 3, "column": "name", "before": "Third", "after": "third"},
+    ]
+
+
+@pytest.mark.asyncio
+async def test_preview_and_process_deduplicate_after_normalization(tmp_path, monkeypatch):
+    monkeypatch.setattr(settings, "UPLOAD_DIR", str(tmp_path))
+    record = dataset_store.save_dataset(
+        original_filename="duplicates.csv", content=b"__quart_row_id,name,value\n5,A,1\n5,a,1\n6,B,2\n",
+    )
+    service = ETLService()
+    preview = await service.preview(record["id"], {})
+    result = await service.process(record["id"], {})
+    assert preview["rows_after"] == result["rows_after"] == 2
+    assert preview["sample_removed_rows"][0]["row"] == 2
+    from infrastructure.storage.schema_reader import read_dataframe
+    frame = read_dataframe(dataset_store.get_dataset_path(result["new_dataset"]["id"]))
+    assert frame.columns == ["__quart_row_id", "name", "value"]
+    assert frame["name"].to_list() == ["a", "b"]

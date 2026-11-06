@@ -281,6 +281,7 @@ def update_dataset(
             from infrastructure.storage.schema_reader import invalidate_dataframe_cache
 
             invalidate_dataframe_cache(new_path)
+            invalidate_dataframe_cache(old_path)
         return record
 
 

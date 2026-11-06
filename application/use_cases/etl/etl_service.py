@@ -38,7 +38,9 @@ class ETLService:
     async def quality(self, dataset_id: int) -> Dict[str, Any]:
         return await asyncio.to_thread(self._quality_blocking, dataset_id)
 
-    def _apply_pipeline(self, df: pl.DataFrame, config: Dict[str, Any]) -> tuple[pl.DataFrame, List[str]]:
+    def _apply_pipeline(
+        self, df: pl.DataFrame, config: Dict[str, Any], *, row_id: Optional[str] = None,
+    ) -> tuple[pl.DataFrame, List[str]]:
         steps: List[str] = []
         if config.get("clean_missing", True):
             strategy = (config.get("missing_strategy") or "drop").lower()
@@ -47,16 +49,17 @@ class ETLService:
             df = DataCleaner.clean_missing_values(df, strategy=strategy)
             steps.append(f"clean_missing:{strategy}")
 
-        if config.get("remove_duplicates", True):
-            df = DataCleaner.remove_duplicates(df)
-            steps.append("remove_duplicates")
-
         if config.get("normalize_strings", True):
             df = DataCleaner.clean_string_columns(df)
             steps.append("normalize_strings")
 
+        if config.get("remove_duplicates", True):
+            subset = [c for c in df.columns if c != row_id]
+            df = DataCleaner.remove_duplicates(df, subset=subset)
+            steps.append("remove_duplicates")
+
         if config.get("remove_outliers", False):
-            numeric_cols = [c for c in df.columns if df[c].dtype in NUMERIC_DTYPES_SET]
+            numeric_cols = [c for c in df.columns if c != row_id and df[c].dtype in NUMERIC_DTYPES_SET]
             if numeric_cols:
                 df = DataCleaner.remove_outliers(df, numeric_cols)
                 steps.append("remove_outliers")
@@ -125,8 +128,13 @@ class ETLService:
             raise NotFoundError(f"Dataset file for {dataset_id} not found")
 
         before = read_dataframe(path)
-        after, steps = self._apply_pipeline(before.clone(), config)
-        changes = DataCleaner.sample_cell_diffs(before, after)
+        row_id = "__quart_row_id"
+        while row_id in before.columns:
+            row_id += "_"
+        tracked = before.with_row_index(row_id)
+        after, steps = self._apply_pipeline(tracked, config, row_id=row_id)
+        changes = DataCleaner.sample_cell_diffs(tracked, after, row_id=row_id)
+        removed = tracked.filter(~pl.col(row_id).is_in(after[row_id].implode())).head(5)
         return {
             "dataset_id": dataset_id,
             "rows_before": before.height,
@@ -134,6 +142,10 @@ class ETLService:
             "rows_removed": max(0, before.height - after.height),
             "steps": steps,
             "missing_strategy": config.get("missing_strategy", "drop"),
+            "sample_removed_rows": [
+                {"row": int(row.pop(row_id)) + 1, "values": {k: _to_py(v) for k, v in row.items()}}
+                for row in removed.iter_rows(named=True)
+            ],
             "sample_changes": [
                 {
                     "row": c["row"],

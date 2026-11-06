@@ -19,6 +19,32 @@ import {
   setResultMessage,
 } from "./render-utils.js";
 
+let columnsRequest = null;
+let passportRequest = null;
+
+function clearSelectedDataset() {
+  columnsRequest?.abort();
+  passportRequest?.abort();
+  state.selectedDatasetId = null;
+  state.datasetRevision += 1;
+  state.columns = [];
+  state.columnsDatasetId = null;
+  state.columnsLoading = false;
+  state.filterValueSuggestCache.clear();
+  localStorage.removeItem(ACTIVE_DATASET_KEY);
+  if ($("#datasetPassport")) $("#datasetPassport").hidden = true;
+  for (const selector of ["#etlDatasetId", "#analysisDatasetId", "#reportDatasetId", "#exportDatasetId", "#knowledgeDatasetId"]) {
+    if ($(selector)) $(selector).value = "";
+  }
+  document.dispatchEvent(new CustomEvent("quart:dataset-changed", {
+    detail: { id: null, revision: state.datasetRevision },
+  }));
+  document.dispatchEvent(new CustomEvent("quart:columns-loaded", {
+    detail: { datasetId: null, columns: [], ready: false },
+  }));
+  updateActiveDatasetLabels();
+}
+
 export function showPanel(name) {
   const aliases = { etl: "datasets", export: "reports", investigate: "analysis" };
   const requested = name;
@@ -78,6 +104,7 @@ export function populateGlobalDatasetSelect(items) {
   if (!sel) return;
   if (!items.length) {
     sel.innerHTML = `<option value="">— нет наборов —</option>`;
+    clearSelectedDataset();
     return;
   }
   sel.innerHTML = items
@@ -88,6 +115,9 @@ export function populateGlobalDatasetSelect(items) {
     .join("");
   if (state.selectedDatasetId && items.some((d) => d.id === state.selectedDatasetId)) {
     sel.value = String(state.selectedDatasetId);
+    if (!state.columnsLoading && state.columnsDatasetId !== state.selectedDatasetId) {
+      setSelectedDataset(state.selectedDatasetId);
+    }
   } else if (items[0]) {
     setSelectedDataset(items[0].id, { skipSelectSync: true });
     sel.value = String(items[0].id);
@@ -99,6 +129,10 @@ export function setSelectedDataset(id, options = {}) {
   const numId = Number(id);
   if (!numId || Number.isNaN(numId)) return;
   state.selectedDatasetId = numId;
+  state.datasetRevision += 1;
+  state.columns = [];
+  state.columnsDatasetId = null;
+  state.columnsLoading = true;
   localStorage.setItem(ACTIVE_DATASET_KEY, String(numId));
   const etl = $("#etlDatasetId");
   const analysis = $("#analysisDatasetId");
@@ -116,9 +150,14 @@ export function setSelectedDataset(id, options = {}) {
   }
   updateActiveDatasetLabels();
   state.filterValueSuggestCache.clear();
+  document.dispatchEvent(new CustomEvent("quart:dataset-changed", {
+    detail: { id: numId, revision: state.datasetRevision },
+  }));
+  document.dispatchEvent(new CustomEvent("quart:columns-loaded", {
+    detail: { datasetId: numId, columns: [], ready: false },
+  }));
   loadDatasetColumns(numId);
   loadDatasetPassport(numId);
-  document.dispatchEvent(new CustomEvent("quart:dataset-changed", { detail: { id: numId } }));
 }
 
 export function renderColumnPicker(columns) {
@@ -171,11 +210,16 @@ export function fillColumnSelect(selectEl, columns, preferredKinds = []) {
 }
 
 export async function loadDatasetColumns(datasetId) {
+  columnsRequest?.abort();
+  const request = new AbortController();
+  columnsRequest = request;
   const id = Number(datasetId);
+  const isCurrent = () => columnsRequest === request && state.selectedDatasetId === id;
   const picker = $("#columnPicker");
   if (!id || Number.isNaN(id)) {
     state.columns = [];
     state.columnsDatasetId = null;
+    state.columnsLoading = false;
     if (picker) {
       picker.innerHTML = `<p class="column-picker-empty">Укажите ID набора данных</p>`;
     }
@@ -187,7 +231,8 @@ export async function loadDatasetColumns(datasetId) {
   }
 
   try {
-    const data = await api(`/datasets/${id}/columns`, { timeoutMs: 20000 });
+    const data = await api(`/datasets/${id}/columns`, { timeoutMs: 20000, signal: request.signal });
+    if (!isCurrent()) return;
     const columns = data?.data?.columns || [];
     state.columns = columns;
     state.columnsDatasetId = id;
@@ -196,10 +241,15 @@ export async function loadDatasetColumns(datasetId) {
     fillColumnSelect($("#compareDateColSelect"), columns, ["datetime", "string"]);
     fillColumnSelect($("#targetColSelect"), columns, ["number"]);
     fillColumnSelect($("#timeseriesDateColSelect"), columns, ["datetime", "string"]);
-    document.dispatchEvent(new CustomEvent("quart:columns-loaded", { detail: { columns } }));
+    state.columnsLoading = false;
+    document.dispatchEvent(new CustomEvent("quart:columns-loaded", {
+      detail: { datasetId: id, columns, ready: true },
+    }));
   } catch (err) {
+    if (!isCurrent() || request.signal.aborted) return;
     state.columns = [];
     state.columnsDatasetId = null;
+    state.columnsLoading = false;
     if (picker) {
       picker.innerHTML = `<p class="column-picker-error">${escapeHtml(err.message)}</p>`;
     }
@@ -207,11 +257,16 @@ export async function loadDatasetColumns(datasetId) {
     fillColumnSelect($("#compareDateColSelect"), []);
     fillColumnSelect($("#targetColSelect"), []);
     fillColumnSelect($("#timeseriesDateColSelect"), []);
-    document.dispatchEvent(new CustomEvent('quart:columns-loaded', { detail: { columns: [] } }));
+    document.dispatchEvent(new CustomEvent('quart:columns-loaded', {
+      detail: { datasetId: id, columns: [], ready: false },
+    }));
   }
 }
 
 export async function loadDatasetPassport(datasetId) {
+  passportRequest?.abort();
+  const request = new AbortController();
+  passportRequest = request;
   const panel = $("#datasetPassport");
   const body = $("#datasetPassportBody");
   const meta = $("#passportMeta");
@@ -222,12 +277,14 @@ export async function loadDatasetPassport(datasetId) {
     return;
   }
   panel.hidden = false;
-  body.innerHTML = `<p class="result-placeholder">Загрузка паспорта…</p>`;
+  setResultMessage(body, "Загрузка паспорта…");
   if (meta) meta.textContent = "";
   try {
-    const data = await api(`/datasets/${id}/profile?sample=50`, { timeoutMs: 30000 });
+    const data = await api(`/datasets/${id}/profile?sample=50`, { timeoutMs: 30000, signal: request.signal });
+    if (passportRequest !== request || state.selectedDatasetId !== id) return;
     renderDatasetPassport(body, meta, data?.data || data);
   } catch (err) {
+    if (passportRequest !== request || state.selectedDatasetId !== id || request.signal.aborted) return;
     body.innerHTML = `<p class="result-error">${escapeHtml(err.message)}</p>`;
   }
 }
@@ -284,7 +341,7 @@ export function renderDatasetPassport(bodyEl, metaEl, profile) {
   bodyEl.innerHTML =
     `<div class="passport-stats">
       <div class="passport-stat"><span>Строк</span><strong>${escapeHtml(formatCell(profile.rows))}</strong></div>
-      <div class="passport-stat"><span>Заполненность</span><strong>${escapeHtml(formatCell(Math.round((profile.completeness || 1) * 1000) / 10))}%</strong></div>
+      <div class="passport-stat"><span>Заполненность</span><strong>${escapeHtml(formatCell(Math.round((profile.completeness ?? 1) * 1000) / 10))}%</strong></div>
       <div class="passport-stat"><span>Дубликаты</span><strong>${escapeHtml(formatCell(profile.duplicate_rows))}</strong></div>
     </div>` +
     lineageHtml +
@@ -683,13 +740,20 @@ export function setupEtl() {
         method: "POST",
         json: config,
       });
-      const rows = Object.entries(data.config || config).map(([k, v]) => ({
-        Параметр: k,
-        Значение: String(v),
-      }));
+      const result = data?.data || data;
+      await loadDatasets();
+      if (state.selectedDatasetId !== datasetId) return;
+      if (result.new_dataset?.id) setSelectedDataset(result.new_dataset.id);
+      const rows = [
+        { Показатель: "Исходный набор", Значение: datasetId },
+        { Показатель: "Новый набор", Значение: result.new_dataset?.id },
+        { Показатель: "Строк до", Значение: result.rows_before },
+        { Показатель: "Строк после", Значение: result.rows_after },
+        { Показатель: "Шаги", Значение: (result.steps || []).join(", ") },
+      ];
       out.innerHTML =
-        `<p class="result-meta">${escapeHtml(data.message || "ETL завершён")} · dataset #${datasetId}</p>` +
-        renderTableBlock("Параметры ETL", ["Параметр", "Значение"], rows);
+        `<p class="result-meta">Подготовка завершена. Исходный набор сохранён.</p>` +
+        renderTableBlock("Результат подготовки", ["Показатель", "Значение"], rows);
       toast("ETL завершён");
     } catch (err) {
       setResultMessage(out, err.message, true);
@@ -698,13 +762,17 @@ export function setupEtl() {
   });
 
   $("#checkQuality").addEventListener("click", async () => {
-    const datasetId = Number($("#etlDatasetId").value);
+    let datasetId;
+    try { datasetId = ensureActiveDataset(); } catch (err) { toast(err.message, true); return; }
+    const revision = state.datasetRevision;
     const out = $("#etlOutput");
     setResultMessage(out, "Проверка качества…");
     try {
       const data = await api(`/etl/quality/${datasetId}`);
+      if (revision !== state.datasetRevision) return;
       renderQualityResult(out, data);
     } catch (err) {
+      if (revision !== state.datasetRevision) return;
       setResultMessage(out, err.message, true);
       toast(err.message, true);
     }
@@ -728,9 +796,11 @@ export function setupEtl() {
       remove_outliers: fd.get("remove_outliers") === "on",
     };
     const out = $("#etlOutput");
-    setResultMessage(out, "Preview ETL…");
+    const revision = state.datasetRevision;
+    setResultMessage(out, "Предпросмотр подготовки…");
     try {
       const data = await api(`/etl/preview/${datasetId}`, { method: "POST", json: config });
+      if (revision !== state.datasetRevision) return;
       const p = data?.data || data;
       const rows = [
         { Показатель: "Строк до", Значение: p.rows_before },
@@ -746,11 +816,15 @@ export function setupEtl() {
         Стало: formatCell(c.after),
       }));
       out.innerHTML =
-        `<p class="result-meta">Preview ETL · набор #${datasetId}</p>` +
+        `<p class="result-meta">Предпросмотр · набор #${datasetId}. Номера строк относятся к исходному набору.</p>` +
         renderTableBlock("Итог", ["Показатель", "Значение"], rows) +
-        renderTableBlock("Примеры изменённых ячеек", ["Строка", "Колонка", "Было", "Стало"], changes);
-      toast("Preview готов");
+        renderTableBlock("Примеры изменённых ячеек", ["Строка", "Колонка", "Было", "Стало"], changes) +
+        renderTableBlock("Примеры удалённых строк", ["Строка", "Значения"], (p.sample_removed_rows || []).map((row) => ({
+          Строка: row.row, Значения: row.values,
+        })));
+      toast("Предпросмотр готов");
     } catch (err) {
+      if (revision !== state.datasetRevision) return;
       setResultMessage(out, err.message, true);
       toast(err.message, true);
     }

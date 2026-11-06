@@ -24,7 +24,7 @@ def get_scheduler() -> AsyncIOScheduler:
     return _scheduler
 
 
-def register_schedule(schedule: Dict[str, Any]) -> None:
+def register_schedule(schedule: Dict[str, Any], *, strict: bool = False) -> None:
     if not schedule.get("enabled", True):
         return
     scheduler = get_scheduler()
@@ -33,6 +33,8 @@ def register_schedule(schedule: Dict[str, Any]) -> None:
     try:
         trigger = _parse_cron(schedule["cron"])
     except Exception as exc:
+        if strict:
+            raise
         logger.warning("Invalid cron for schedule %s: %s", schedule.get("id"), exc)
         return
 
@@ -66,6 +68,7 @@ def _parse_cron(cron: str) -> CronTrigger:
     if len(parts) == 5:
         minute, hour, day, month, day_of_week = parts
         return CronTrigger(
+            timezone="UTC",
             minute=minute,
             hour=hour,
             day=day,
@@ -75,6 +78,7 @@ def _parse_cron(cron: str) -> CronTrigger:
     if len(parts) == 6:
         second, minute, hour, day, month, day_of_week = parts
         return CronTrigger(
+            timezone="UTC",
             second=second,
             minute=minute,
             hour=hour,

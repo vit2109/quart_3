@@ -18,6 +18,8 @@ export const state = {
   datasetsCache: [],
   columns: [],
   columnsDatasetId: null,
+  columnsLoading: false,
+  datasetRevision: 0,
   currentReportId: null,
   exportOffset: 0,
   exportLimit: 100,
@@ -43,6 +45,7 @@ export function pretty(data) {
 }
 
 export async function api(path, options = {}) {
+  options = { ...options };
   const headers = { ...(options.headers || {}) };
   if (state.token) headers.Authorization = `Bearer ${state.token}`;
   if (options.json) {
@@ -57,7 +60,9 @@ export async function api(path, options = {}) {
     const res = await fetch(`${API}${path}`, {
       ...options,
       headers,
-      signal: controller.signal,
+      signal: options.signal
+        ? AbortSignal.any([controller.signal, options.signal])
+        : controller.signal,
     });
     let data = null;
     const text = await res.text();
@@ -82,12 +87,14 @@ export async function api(path, options = {}) {
       }
       const errMsg = typeof detail === "string" ? detail : pretty(detail);
       const err = new Error(errMsg);
+      err.status = res.status;
       if (extraDetails) err.details = extraDetails;
       throw err;
     }
     return data;
   } catch (err) {
     if (err.name === "AbortError") {
+      if (options.signal?.aborted) throw err;
       throw new Error(
         options.timeoutMs >= 600000
           ? "AI-анализ занял слишком много времени. Первая загрузка модели может занять несколько минут — попробуйте ещё раз или увеличьте LLM_TIMEOUT в .env"

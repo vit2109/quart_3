@@ -126,7 +126,7 @@ async def api_info():
     return {
         "message": "СЦ-отчеты API",
         "version": "1.0.0",
-        "app_version": "0.1.0",
+        "app_version": "0.2.0",
         "docs": "/docs" if settings.DEBUG else None,
         "redoc": "/redoc" if settings.DEBUG else None,
         "status": "running",
@@ -143,7 +143,7 @@ async def health_check():
 
         app_version = pkg_version("quart-2-01")
     except Exception:
-        app_version = "0.1.0"
+        app_version = "0.2.0"
 
     return build_health_payload(
         app_version=app_version,

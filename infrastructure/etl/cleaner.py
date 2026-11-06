@@ -74,7 +74,7 @@ class DataCleaner:
 
     @staticmethod
     def remove_duplicates(df: pl.DataFrame, subset: Optional[List[str]] = None) -> pl.DataFrame:
-        return df.unique(subset=subset)
+        return df.unique(subset=subset, maintain_order=True)
 
     @staticmethod
     def clean_string_columns(df: pl.DataFrame) -> pl.DataFrame:
@@ -112,21 +112,42 @@ class DataCleaner:
         after: pl.DataFrame,
         max_rows: int = 5,
         max_cells: int = 20,
+        *,
+        row_id: Optional[str] = None,
     ) -> List[dict]:
-        """Примеры изменённых ячеек (по индексу строки до min height)."""
+        """Сопоставить сохранённые строки по техническому ID, без ложных сдвигов."""
         changes: List[dict] = []
-        limit = min(before.height, after.height, max_rows)
-        cols = [c for c in before.columns if c in after.columns]
-        for i in range(limit):
+        cols = [c for c in before.columns if c in after.columns and c != row_id]
+        if row_id:
+            sampled = after.head(max_rows)
+            originals = {
+                row[row_id]: row for row in before.filter(
+                    pl.col(row_id).is_in(sampled[row_id].implode())
+                ).iter_rows(named=True)
+            }
+            pairs = (
+                (row[row_id] + 1, originals[row[row_id]], row)
+                for row in sampled.iter_rows(named=True)
+                if row[row_id] in originals
+            )
+        else:
+            pairs = (
+                (i + 1, original, changed)
+                for i, (original, changed) in enumerate(zip(
+                    before.head(max_rows).iter_rows(named=True),
+                    after.head(max_rows).iter_rows(named=True),
+                ))
+            )
+        for row_number, original, changed in pairs:
             for col in cols:
                 if len(changes) >= max_cells:
                     return changes
-                b_val = before[col][i]
-                a_val = after[col][i]
+                b_val = original[col]
+                a_val = changed[col]
                 if b_val != a_val and not (b_val is None and a_val is None):
                     changes.append(
                         {
-                            "row": i + 1,
+                            "row": row_number,
                             "column": col,
                             "before": b_val,
                             "after": a_val,

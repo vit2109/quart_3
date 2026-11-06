@@ -238,7 +238,7 @@ class ExportService:
         """Преобразовать DataFrame в список JSON-сериализуемых строк."""
         return [{k: _to_py(v) for k, v in row.items()} for row in df.to_dicts()]
 
-    def query(
+    def _prepare_result(
         self,
         dataset_id: int,
         *,
@@ -249,16 +249,11 @@ class ExportService:
         columns: Optional[List[str]] = None,
         sort_by: Optional[str] = None,
         sort_dir: str = "asc",
-        limit: int = 100,
-        offset: int = 0,
-    ) -> Dict[str, Any]:
-        """Выполнить запрос к набору: фильтры, группировка или сырой просмотр."""
+    ) -> Tuple[pl.DataFrame, Dict[str, Any]]:
+        """Общая выборка для просмотра и экспорта, до ограничения строк."""
         mode = (mode or "raw").lower()
         if mode not in {"raw", "grouped"}:
             raise ValidationError("mode must be raw or grouped")
-
-        limit = max(1, min(int(limit or 100), 1000))
-        offset = max(0, int(offset or 0))
 
         df = self._load(dataset_id)
         source_rows = df.height
@@ -276,29 +271,49 @@ class ExportService:
                 result = filtered
 
         result = self._apply_sort(result, sort_by, sort_dir)
-        total_result = result.height
-        page = result.slice(offset, limit)
-
-        payload = {
+        return result, {
             "dataset_id": dataset_id,
             "mode": mode,
             "source_rows": source_rows,
             "filtered_rows": filtered_rows,
-            "total_rows": total_result,
-            "offset": offset,
-            "limit": limit,
-            "returned_rows": page.height,
-            "columns": list(page.columns),
-            "rows": self._rows_to_dicts(page),
+            "total_rows": result.height,
             "filters_applied": len(filters or []),
             "group_by": group_by or [],
         }
+
+    def query(
+        self,
+        dataset_id: int,
+        *,
+        mode: str = "raw",
+        filters: Optional[List[Dict[str, Any]]] = None,
+        group_by: Optional[List[str]] = None,
+        aggregations: Optional[List[Dict[str, Any]]] = None,
+        columns: Optional[List[str]] = None,
+        sort_by: Optional[str] = None,
+        sort_dir: str = "asc",
+        limit: int = 100,
+        offset: int = 0,
+    ) -> Dict[str, Any]:
+        """Пагинированный просмотр; размер страницы не влияет на экспорт."""
+        limit = max(1, min(int(limit or 100), 1000))
+        offset = max(0, int(offset or 0))
+        result, payload = self._prepare_result(
+            dataset_id, mode=mode, filters=filters, group_by=group_by,
+            aggregations=aggregations, columns=columns, sort_by=sort_by,
+            sort_dir=sort_dir,
+        )
+        page = result.slice(offset, limit)
+        payload.update(
+            offset=offset, limit=limit, returned_rows=page.height,
+            columns=list(page.columns), rows=self._rows_to_dicts(page),
+        )
         from core.result_limits import apply_result_limit_meta
 
         apply_result_limit_meta(
             payload,
-            mode=mode,
-            total_rows=total_result,
+            mode=payload["mode"],
+            total_rows=result.height,
             returned_rows=page.height,
             limit=limit,
         )
@@ -318,9 +333,9 @@ class ExportService:
 
         # Экспорт без пагинации — все строки результата
         query_kwargs = dict(query_kwargs)
-        query_kwargs["limit"] = 100_000
-        query_kwargs["offset"] = 0
-        data = self.query(dataset_id, **query_kwargs)
+        query_kwargs.pop("limit", None)
+        query_kwargs.pop("offset", None)
+        result, metadata = self._prepare_result(dataset_id, **query_kwargs)
 
         item = dataset_store.get_dataset(dataset_id) or {}
         base = f"export_{dataset_id}_{item.get('name', 'data')}".replace(" ", "_")
@@ -328,19 +343,9 @@ class ExportService:
         if file_format == "json":
             payload = json.dumps(
                 {
-                    "meta": {
-                        k: data[k]
-                        for k in (
-                            "dataset_id",
-                            "mode",
-                            "source_rows",
-                            "filtered_rows",
-                            "total_rows",
-                            "group_by",
-                        )
-                    },
-                    "columns": data["columns"],
-                    "rows": data["rows"],
+                    "meta": metadata,
+                    "columns": list(result.columns),
+                    "rows": self._rows_to_dicts(result),
                 },
                 ensure_ascii=False,
                 indent=2,
@@ -348,14 +353,14 @@ class ExportService:
             return payload, "application/json", f"{base}.json"
 
         if file_format == "xlsx":
-            df = pl.DataFrame(data["rows"], infer_schema_length=None)
+            if result.height > 1_048_575 or result.width > 16_384:
+                raise ValidationError("Результат превышает размер листа Excel. Выберите CSV или JSON.")
             buf = io.BytesIO()
             try:
-                df.write_excel(buf)
+                result.write_excel(buf)
             except Exception as e:
                 raise ValidationError(
-                    "Экспорт XLSX недоступен: установите пакет xlsxwriter "
-                    f"(`uv add xlsxwriter`). Детали: {e}"
+                    "Не удалось сформировать файл Excel. Проверьте данные или выберите CSV."
                 ) from e
             return buf.getvalue(), (
                 "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
@@ -363,9 +368,8 @@ class ExportService:
 
         buf = io.StringIO()
         writer = csv.writer(buf)
-        writer.writerow(data["columns"])
-        for row in data["rows"]:
-            writer.writerow([row.get(c, "") for c in data["columns"]])
+        writer.writerow(result.columns)
+        writer.writerows(result.iter_rows())
         return buf.getvalue().encode("utf-8-sig"), "text/csv; charset=utf-8", f"{base}.csv"
 
     def get_column_values(
