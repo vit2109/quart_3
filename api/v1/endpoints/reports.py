@@ -3,6 +3,7 @@
 import csv
 import io
 import json
+from html import escape
 from typing import Any, List, Optional
 
 from fastapi import APIRouter, HTTPException, Query
@@ -14,6 +15,7 @@ from api.v1.endpoints.export_data import FilterSpec
 from api.deps import AnalystDep, ViewerDep
 from application.use_cases.reports.report_service import CHART_TYPES, ReportService
 from application.use_cases.reports.pdf_export import report_to_pdf
+from application.use_cases.reports.report_metadata import audit_tables, chart_data_table
 from core.exceptions import AppException
 from infrastructure.storage import report_store
 
@@ -25,19 +27,23 @@ class ReportGenerateRequest(BaseModel):
 
     dataset_id: int
     report_type: str = "summary"
-    group_by: List[str] = Field(default_factory=list)
-    metrics: List[str] = Field(default_factory=list)
+    group_by: Optional[List[str]] = None
+    metrics: Optional[List[str]] = None
     top_n: int = Field(default=10, ge=3, le=50)
     chart_types: List[str] = Field(
         default_factory=lambda: ["bar", "histogram", "pie"]
     )
     chart_metric: Optional[str] = None
     filters: List[FilterSpec] = Field(default_factory=list)
+    include_research: bool = False
 
 
 def _report_to_html(report: dict) -> str:
     """Сформировать автономный HTML-документ из отчёта."""
-    title = report.get("name") or f"Отчёт #{report.get('id', '')}"
+    def safe(value):
+        return escape(str(value) if value is not None else "—", quote=True)
+
+    title = safe(report.get("name") or f"Отчёт #{report.get('id', '')}")
     parts = [
         "<!DOCTYPE html><html lang='ru'><head><meta charset='utf-8'>",
         f"<title>{title}</title>",
@@ -49,34 +55,47 @@ def _report_to_html(report: dict) -> str:
         "article{white-space:pre-wrap;line-height:1.5}",
         "</style></head><body>",
         f"<h1>{title}</h1>",
-        f"<p class='meta'>Набор #{report.get('dataset_id')} · "
-        f"{report.get('report_type', '')} · {report.get('created_at', '')}</p>",
+        f"<p class='meta'>Набор #{safe(report.get('dataset_id'))} · "
+        f"{safe(report.get('report_type', ''))} · {safe(report.get('created_at', ''))}</p>",
     ]
 
     if report.get("analysis_text"):
-        parts.append(f"<h2>AI-анализ</h2><article>{report['analysis_text']}</article>")
+        parts.append(f"<h2>Пояснение AI</h2><article>{safe(report['analysis_text'])}</article>")
 
-    for table in report.get("tables") or []:
-        parts.append(f"<h2>{table.get('title', 'Таблица')}</h2>")
+    charts = report.get("charts") or []
+    for chart in charts:
+        from reportlab.graphics import renderSVG
+        from application.use_cases.reports.pdf_export import _chart_drawing
+
+        parts.append(f"<h2>{safe(chart.get('title') or 'Диаграмма')}</h2>")
+        drawing = _chart_drawing(chart, "Helvetica")
+        if drawing is not None:
+            svg = renderSVG.drawToString(drawing)
+            parts.append(svg[svg.index("<svg"):])
+
+    for table in [*(report.get("tables") or []), *audit_tables(report), *(chart_data_table(c) for c in charts)]:
+        parts.append(f"<h2>{safe(table.get('title', 'Таблица'))}</h2>")
+        if table.get("result_truncated"):
+            parts.append(f"<p class='meta'>Неполная таблица: показано {len(table.get('rows') or [])} из {safe(table.get('total_rows'))} строк.</p>")
         cols = table.get("columns") or []
         rows = table.get("rows") or []
         if not cols:
             continue
         parts.append("<table><thead><tr>")
-        parts.extend(f"<th>{c}</th>" for c in cols)
+        parts.extend(f"<th>{safe(c)}</th>" for c in cols)
         parts.append("</tr></thead><tbody>")
         for row in rows:
             parts.append("<tr>")
             for c in cols:
                 val = row.get(c, "")
-                parts.append(f"<td>{val if val is not None else '—'}</td>")
+                parts.append(f"<td>{safe(val)}</td>")
             parts.append("</tr>")
         parts.append("</tbody></table>")
 
     insights = report.get("insights") or []
     if insights:
         parts.append("<h2>Ключевые выводы</h2><ul>")
-        parts.extend(f"<li>{i}</li>" for i in insights)
+        parts.extend(f"<li>{safe(i)}</li>" for i in insights)
         parts.append("</ul>")
 
     parts.append("</body></html>")
@@ -87,8 +106,10 @@ def _report_tables_to_csv(report: dict) -> str:
     """Экспорт всех таблиц отчёта в один CSV с разделителями секций."""
     buf = io.StringIO()
     writer = csv.writer(buf)
-    for table in report.get("tables") or []:
+    for table in [*(report.get("tables") or []), *audit_tables(report), *(chart_data_table(c) for c in report.get("charts") or [])]:
         writer.writerow([f"=== {table.get('title', 'Таблица')} ==="])
+        if table.get("result_truncated"):
+            writer.writerow([f"Показано {len(table.get('rows') or [])} из {table.get('total_rows')} строк"])
         cols = table.get("columns") or []
         if cols:
             writer.writerow(cols)
@@ -201,6 +222,7 @@ async def generate_report(body: ReportGenerateRequest, _user: AnalystDep):
             chart_types=body.chart_types,
             chart_metric=body.chart_metric,
             filters=[f.model_dump() for f in body.filters],
+            include_research=body.include_research,
         )
         return {
             "status": "success",

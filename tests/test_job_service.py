@@ -53,3 +53,60 @@ async def test_scheduled_report_preserves_chart_metric(monkeypatch):
     monkeypatch.setattr("application.use_cases.reports.report_service.ReportService.generate", generate)
     await _handle_report_generate({"dataset_id": 1, "chart_metric": "amount"})
     assert generate.call_args.kwargs["chart_metric"] == "amount"
+
+
+@pytest.mark.asyncio
+async def test_scheduled_report_keeps_explicit_empty_fields(monkeypatch):
+    generate = AsyncMock(return_value={"id": 1, "name": "Daily"})
+    monkeypatch.setattr("application.use_cases.reports.report_service.ReportService.generate", generate)
+    await _handle_report_generate({"dataset_id": 1, "group_by": [], "metrics": [], "chart_types": [], "include_research": True})
+    assert generate.call_args.kwargs["group_by"] == []
+    assert generate.call_args.kwargs["metrics"] == []
+    assert generate.call_args.kwargs["chart_types"] == []
+    assert generate.call_args.kwargs["include_research"] is True
+
+
+@pytest.mark.asyncio
+async def test_job_progress_from_worker_is_persisted_and_request_scoped(tmp_path, monkeypatch):
+    import asyncio
+    from core.task_progress import progress, progress_sink
+
+    monkeypatch.setattr(settings, "USER_DATA_DIR", str(tmp_path))
+    monkeypatch.setattr("core.db_state.database_available", False)
+    async def handler(payload):
+        await asyncio.to_thread(progress, "retrieving", "Поиск источников")
+        return {"answer": "done"}
+    monkeypatch.setattr(JobService, "_handlers", {"test": handler})
+    record = job_store.create_run("test", {})
+    await JobService()._execute(record["id"], "test", {})
+    saved = job_store.get_run(record["id"])
+    assert saved["status"] == "completed"
+    assert saved["progress"]["stage"] == "retrieving"
+    assert progress_sink.get() is None
+
+
+@pytest.mark.asyncio
+async def test_submit_returns_before_optional_database_mirror(tmp_path, monkeypatch):
+    import asyncio
+
+    monkeypatch.setattr(settings, "USER_DATA_DIR", str(tmp_path))
+    monkeypatch.setattr(JobService, "_handlers", {"test": AsyncMock(return_value={"answer": "done"})})
+    release = asyncio.Event()
+    entered = asyncio.Event()
+
+    async def mirror(run):
+        entered.set()
+        await release.wait()
+
+    service = JobService()
+    monkeypatch.setattr(service, "_mirror_run_to_pg", mirror)
+    execute = AsyncMock()
+    monkeypatch.setattr(service, "_execute", execute)
+    try:
+        run = await asyncio.wait_for(service.submit("test", {}), timeout=1)
+        assert run["id"]
+        await asyncio.wait_for(entered.wait(), timeout=1)
+        assert not release.is_set()
+    finally:
+        release.set()
+        await asyncio.sleep(0)

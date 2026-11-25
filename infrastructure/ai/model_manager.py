@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+import json
 import threading
 from pathlib import Path
 from typing import Dict, Optional, Tuple
@@ -98,6 +99,9 @@ def ensure_gguf_model(profile: Optional[ModelProfileConfig] = None) -> Path:
     if target.exists() and target.stat().st_size > 1_000_000:
         return target
 
+    if not settings.LLM_ALLOW_DOWNLOAD:
+        raise AIError("GGUF-модель отсутствует локально. Подготовьте модель до запуска сервера.")
+
     target.parent.mkdir(parents=True, exist_ok=True)
     repo = cfg.llama_hf_repo
     filename = cfg.llama_gguf_file
@@ -137,15 +141,22 @@ def ensure_transformers_model(profile: Optional[ModelProfileConfig] = None) -> s
     """
     cfg = profile or resolve_model_profile("main")
     model_id = cfg.transformers_model_id
+    local_dir = models_dir(cfg) / "hf" / model_id.replace("/", "__")
+    for candidate in (Path(model_id), local_dir):
+        if _complete_transformers_model(candidate):
+            return str(candidate.resolve())
+    if not settings.LLM_ALLOW_DOWNLOAD:
+        raise AIError(
+            f"Модель {model_id} не подготовлена локально. "
+            "Для Qwen2.5-1.5B-Instruct выполните .venv/Scripts/python.exe scripts/prepare_llm_model.py "
+            "до запуска сервера. Скачивание во время запроса отключено."
+        )
     try:
         from huggingface_hub import snapshot_download
     except ImportError:
         return model_id
 
     try:
-        local_dir = models_dir(cfg) / "hf" / model_id.replace("/", "__")
-        if local_dir.exists() and any(local_dir.rglob("*.safetensors")):
-            return str(local_dir)
         logger.info("Downloading transformers model %s ...", model_id)
         path = snapshot_download(
             repo_id=model_id,
@@ -156,6 +167,20 @@ def ensure_transformers_model(profile: Optional[ModelProfileConfig] = None) -> s
     except Exception as e:
         logger.warning("snapshot_download failed (%s), will rely on HF cache", e)
         return model_id
+
+
+def _complete_transformers_model(path: Path) -> bool:
+    """Do not treat a partial multi-shard download as an offline-ready model."""
+    if not (path / "config.json").is_file():
+        return False
+    index = path / "model.safetensors.index.json"
+    if index.is_file():
+        try:
+            shards = set(json.loads(index.read_text(encoding="utf-8"))["weight_map"].values())
+            return bool(shards) and all((path / shard).is_file() and (path / shard).stat().st_size > 0 for shard in shards)
+        except (OSError, ValueError, KeyError, TypeError):
+            return False
+    return (path / "model.safetensors").is_file() and (path / "model.safetensors").stat().st_size > 0
 
 
 _llama_lock = threading.Lock()

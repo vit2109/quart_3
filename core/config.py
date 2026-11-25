@@ -48,17 +48,26 @@ class Settings(BaseSettings):
     SQL_TRANSFORMERS_MODEL_ID: Optional[str] = None
     LLM_MODEL: Optional[str] = None  # устаревший alias, см. LLAMA_MODEL_PATH
     LLM_TIMEOUT: int = 900
+    LLM_ALLOW_DOWNLOAD: bool = True
+    LLM_TORCH_THREADS: int = 4
     LLM_MAX_TOKENS: int = 800
     LLM_TEMPERATURE: float = 0.4
     LLM_REPETITION_PENALTY: float = 1.18
     AI_ANALYZE_MAX_TOKENS: int = 700
     AI_CONTEXT_MAX_CHARS: int = 8000
+    LLM_MIN_RESPONSE_TOKENS: int = 128
+    LLM_CONTEXT_SAFETY_TOKENS: int = 32
     EMBEDDING_MODEL: str = "sentence-transformers/all-MiniLM-L6-v2"
     
     # RAG
     CHROMA_PERSIST_DIR: str = "./chroma_db"
     CHROMA_STARTUP_CHECK: bool = False  # health Chroma при старте (может замедлять запуск)
     RAG_TOP_K: int = 5
+    RAG_VECTOR_TIMEOUT: float = 15.0
+    RAG_MAX_TOKENS: int = 256
+    RAG_CANDIDATE_LIMIT: int = 80
+    RAG_MIN_VECTOR_SCORE: float = 0.2
+    RAG_MAX_CHUNKS_PER_DOCUMENT: int = 2
     KNOWLEDGE_MAX_TEXT_BYTES: int = 2_000_000  # ~2 МБ текста на документ
     KNOWLEDGE_MAX_CHUNKS: int = 200  # макс. фрагментов за одну индексацию
     EMBEDDING_BATCH_SIZE: int = 2  # меньше = меньше пик RAM при encode

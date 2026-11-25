@@ -153,7 +153,7 @@ function renderSearchResults(data) {
     setResult(out, "Ничего не найдено");
     return;
   }
-  out.innerHTML = results
+  out.innerHTML = (q().renderLlmProcess?.(data) || "") + results
     .map(
       (r, i) => `
     <div class="search-hit">
@@ -169,13 +169,13 @@ function renderAskResult(data) {
   const sources = (data?.sources || [])
     .map(
       (s) =>
-        `<li><strong>${escapeHtml(s.document_title || s.chunk_id)}</strong>${s.section_title ? ` · ${escapeHtml(s.section_title)}` : ""}${s.page_number ? ` · стр. ${escapeHtml(String(s.page_number))}` : ""} · score ${s.score} — ${escapeHtml(s.preview || "")}</li>`
+        `<li><strong>[${escapeHtml(s.source_id || String(s.rank))}] ${escapeHtml(s.document_title || s.chunk_id)}</strong>${s.section_title ? ` · ${escapeHtml(s.section_title)}` : ""}${s.page_number ? ` · стр. ${escapeHtml(String(s.page_number))}` : ""} — ${escapeHtml(s.excerpt || s.preview || "")}</li>`
     )
     .join("");
   const hits = data?.search?.results || [];
   const rawBlock =
     hits.length > 0
-      ? `<details class="search-raw-details"><summary>Найденные фрагменты (${hits.length})</summary>${hits
+      ? `<details class="search-raw-details"${data.llm_status === "failed" || data.llm_status === "timeout" ? " open" : ""}><summary>Найденные фрагменты (${hits.length})</summary>${hits
           .map(
             (r, i) =>
               `<div class="search-hit"><p class="result-meta">#${i + 1} · score ${escapeHtml(String(r.hybrid_score ?? r.vector_score ?? 0))}</p><p>${escapeHtml(r.text || "")}</p></div>`
@@ -183,10 +183,25 @@ function renderAskResult(data) {
           .join("")}</details>`
       : "";
   out.innerHTML =
-    `<p class="result-meta">Ответ LLM на основе поиска</p>` +
+    `<p class="result-meta">${data.llm_status === "failed" || data.llm_status === "timeout" ? "Результаты поиска без ответа LLM" : "Ответ LLM на основе поиска"}</p>` +
+    (data.result_warning ? `<p class="result-warning" role="status">${escapeHtml(data.result_warning)}</p>` : "") +
+    (q().renderLlmProcess?.(data) || "") +
     `<article class="ai-narrative">${escapeHtml(data.answer || "")}</article>` +
     (sources ? `<ul class="insights-list">${sources}</ul>` : "") +
     rawBlock;
+}
+
+async function pollSearchAnswer(jobId, out, timeoutSeconds) {
+  const deadline = Date.now() + (timeoutSeconds + 300) * 1000;
+  for (;;) {
+    const response = await q().api(`/knowledge/search-jobs/${encodeURIComponent(jobId)}`, { timeoutMs: 60000 });
+    const run = response?.data || {};
+    if (run.status === "completed") return run.result || {};
+    if (run.status === "failed") throw new Error(run.error || "Обработка запроса завершилась с ошибкой");
+    setResult(out, `${run.progress?.message || "Ожидание обработки запроса"}…`);
+    if (Date.now() >= deadline) throw new Error("Превышено время ожидания задачи. Проверьте её состояние во вкладке задач.");
+    await new Promise((resolve) => setTimeout(resolve, 2000));
+  }
 }
 
 function setupDropzone() {
@@ -346,6 +361,7 @@ function setupKnowledge() {
 
   $("#knowledgeSearchForm")?.addEventListener("submit", async (e) => {
     e.preventDefault();
+    if (e.target.dataset.searchBusy) return;
     const fd = new FormData(e.target);
     const query = String(fd.get("query") || "").trim();
     if (!query) {
@@ -353,6 +369,9 @@ function setupKnowledge() {
       return;
     }
     const withLlm = Boolean($("#knowledgeSearchWithLlm")?.checked);
+    e.target.dataset.searchBusy = "true";
+    const submit = e.target.querySelector('[type="submit"]');
+    if (submit) submit.disabled = true;
     const out = $("#knowledgeSearchOutput");
     setResult(
       out,
@@ -369,10 +388,12 @@ function setupKnowledge() {
           top_k: Number(fd.get("top_k") || 6),
           document_id: $("#knowledgeSearchDoc")?.value || null,
           with_llm: withLlm,
+          background: withLlm,
         },
-        timeoutMs: withLlm ? 900000 : 120000,
+        timeoutMs: 120000,
       });
-      const data = res?.data || res;
+      let data = res?.data || res;
+      if (data.job_id) data = await pollSearchAnswer(data.job_id, out, data.llm_timeout || 900);
       if (withLlm) {
         renderAskResult(data);
       } else {
@@ -381,6 +402,9 @@ function setupKnowledge() {
     } catch (err) {
       setResult(out, err.message, true);
       if (withLlm) q().toast(err.message, true);
+    } finally {
+      delete e.target.dataset.searchBusy;
+      if (submit) submit.disabled = false;
     }
   });
 

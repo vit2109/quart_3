@@ -227,7 +227,7 @@ def vector_search(
 
     results = []
     for chunk_id, doc, meta, dist in zip(ids, docs, metas, dists):
-        vector_score = max(0.0, 1.0 - float(dist or 1.0))
+        vector_score = max(0.0, 1.0 - float(dist if dist is not None else 1.0))
         results.append(
             {
                 "id": chunk_id,

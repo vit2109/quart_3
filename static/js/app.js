@@ -9,6 +9,7 @@ import {
   ensureActiveDataset,
   escapeHtml,
   formatCell,
+  renderLlmProcess,
   state,
   toast,
 } from "./quart-core.js";
@@ -458,6 +459,7 @@ function init() {
     toast,
     escapeHtml,
     formatCell,
+    renderLlmProcess,
     state,
     $,
     $$,

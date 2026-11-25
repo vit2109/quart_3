@@ -3,18 +3,58 @@
 from __future__ import annotations
 
 import math
+import logging
 import re
+from concurrent.futures import Future, TimeoutError as FutureTimeoutError
+from contextvars import copy_context
+from threading import BoundedSemaphore, Thread
 from collections import Counter
 from typing import Any, Dict, List, Optional, Sequence
 
 from infrastructure.ai.rag import chroma_client
 from infrastructure.knowledge import chunk_store
+from core.config import settings
+from core.exceptions import AIError
+from core.task_progress import progress
+from infrastructure.ai.execution import check_cancelled
+
+logger = logging.getLogger(__name__)
 
 TOKEN_RE = re.compile(r"[\w\d_]+", re.UNICODE)
+_vector_slot = BoundedSemaphore(1)
+
+
+def bounded_vector_search(collection_name, query, **kwargs):
+    """One active vector worker; a cold or stuck model cannot stall lexical fallback."""
+    slot = _vector_slot
+    if not slot.acquire(blocking=False):
+        raise AIError("Векторный поиск занят предыдущим запросом")
+    future = Future()
+    context = copy_context()
+
+    def worker():
+        try:
+            result = context.run(chroma_client.vector_search, collection_name, query, **kwargs)
+        except BaseException as exc:
+            slot.release()
+            future.set_exception(exc)
+        else:
+            slot.release()
+            future.set_result(result)
+
+    try:
+        Thread(target=worker, name="rag-vector-search", daemon=True).start()
+    except BaseException:
+        slot.release()
+        raise
+    try:
+        return future.result(timeout=max(0.01, float(settings.RAG_VECTOR_TIMEOUT)))
+    except FutureTimeoutError as exc:
+        raise AIError(f"Векторный поиск превысил лимит {settings.RAG_VECTOR_TIMEOUT:g} с") from exc
 
 
 def _tokens(text: str) -> List[str]:
-    return [token.casefold() for token in TOKEN_RE.findall(text or "") if len(token) > 1]
+    return [token.casefold().replace("ё", "е") for token in TOKEN_RE.findall(text or "") if len(token) > 1 or token.isdigit()]
 
 
 def _searchable_text(item: Dict[str, Any]) -> str:
@@ -76,14 +116,81 @@ def keyword_score(query: str, text: str, metadata: Optional[Dict[str, Any]] = No
 
 def hybrid_search(collection_name: str, query: str, *, top_k: int = 8, alpha: float = 0.65,
                   document_id: Optional[str] = None) -> List[Dict[str, Any]]:
-    """Объединить vector и BM25 результаты через weighted reciprocal-rank fusion."""
-    candidate_count = max(top_k * 4, 20)
-    where = {"document_id": document_id} if document_id else None
-    vector_hits = chroma_client.vector_search(collection_name, query, n_results=candidate_count, where=where)
-    lexical_candidates = chunk_store.all_chunks(collection_name)
-    if document_id:
-        lexical_candidates = [item for item in lexical_candidates if item.get("document_id") == document_id]
-    keyword_hits = lexical_search(query, lexical_candidates, limit=candidate_count)
+    return retrieve(collection_name, query, top_k=top_k, alpha=alpha, document_id=document_id)["results"]
+
+
+def _document_id(item):
+    return (item.get("metadata") or {}).get("document_id") or item.get("document_id")
+
+
+def diversify(hits: List[dict], top_k: int) -> tuple[list[dict], int]:
+    """Deduplicate overlapping evidence and prefer different documents first."""
+    selected, deferred = [], []
+    counts = Counter()
+    duplicates = 0
+    token_sets = []
+    for hit in hits:
+        body = set(_tokens(hit.get("text", "")))
+        normalized = " ".join((hit.get("text") or "").casefold().split())
+        if any(normalized == old[0] or (body and len(body & old[1]) / max(len(body | old[1]), 1) >= 0.85)
+               for old in token_sets):
+            duplicates += 1
+            continue
+        token_sets.append((normalized, body))
+        doc_id = _document_id(hit) or hit["id"]
+        if counts[doc_id] >= max(1, settings.RAG_MAX_CHUNKS_PER_DOCUMENT):
+            deferred.append(hit)
+        else:
+            selected.append(hit)
+            counts[doc_id] += 1
+    return (selected + deferred)[:top_k], duplicates
+
+
+def retrieve(collection_name: str, query: str, *, top_k: int = 8, alpha: float = 0.65,
+             document_id: Optional[str] = None, document_ids: Optional[List[str]] = None,
+             mode: str = "hybrid") -> dict:
+    """Independent retrieval channels, scoped rank fusion and explicit degradation."""
+    if mode not in {"hybrid", "vector", "keyword"}:
+        raise ValueError("mode must be hybrid, vector or keyword")
+    progress("retrieving", "Поиск и ранжирование фрагментов документов")
+    check_cancelled()
+    k = max(1, min(int(top_k), 100))
+    candidate_count = min(max(k * 4, 20), max(k, int(settings.RAG_CANDIDATE_LIMIT)))
+    scope = set(document_ids) if document_ids is not None else None
+    if document_id is not None:
+        scope = {document_id} if scope is None else scope & {document_id}
+    if scope == set():
+        return {"results": [], "retrieval": {"mode": mode, "candidate_count": 0, "warnings": [], "documents": 0}}
+    where = {"document_id": {"$in": sorted(scope)}} if scope is not None else None
+    if scope is not None and len(scope) == 1:
+        where = {"document_id": next(iter(scope))}
+    vector_hits, keyword_hits = [], []
+    errors = []
+    succeeded = []
+    if mode in {"hybrid", "vector"}:
+        try:
+            vector_hits = bounded_vector_search(collection_name, query, n_results=candidate_count, where=where)
+            vector_hits = [hit for hit in vector_hits if (scope is None or _document_id(hit) in scope)
+                           and float(hit.get("vector_score") or 0) >= settings.RAG_MIN_VECTOR_SCORE]
+            succeeded.append("vector")
+        except Exception as exc:
+            check_cancelled()
+            logger.warning("Vector retrieval unavailable: %s", exc)
+            errors.append(f"Векторный поиск недоступен: {exc}")
+    # In vector mode, lexical fallback still provides a useful local search.
+    if mode in {"hybrid", "keyword"} or not vector_hits:
+        check_cancelled()
+        try:
+            lexical_candidates = chunk_store.all_chunks(collection_name)
+            if scope is not None:
+                lexical_candidates = [item for item in lexical_candidates if _document_id(item) in scope]
+            keyword_hits = lexical_search(query, lexical_candidates, limit=candidate_count)
+            succeeded.append("keyword")
+        except Exception as exc:
+            logger.warning("Keyword retrieval unavailable: %s", exc)
+            errors.append("Лексический поиск недоступен")
+    if not succeeded:
+        raise AIError("Поиск недоступен: не удалось прочитать ни векторный индекс, ни текстовые фрагменты.")
     merged: Dict[str, Dict[str, Any]] = {}
     vector_rank: Dict[str, int] = {}
     keyword_rank: Dict[str, int] = {}
@@ -101,12 +208,21 @@ def hybrid_search(collection_name: str, query: str, *, top_k: int = 8, alpha: fl
                                                "vector_score": 0.0, "keyword_score": 0.0})
         current["keyword_score"] = hit["keyword_score"]
     rrf_constant = 60
+    vector_weight = alpha if "keyword" in succeeded else 1.0
+    keyword_weight = 1 - alpha if "vector" in succeeded else 1.0
     for chunk_id, item in merged.items():
         score = 0.0
         if chunk_id in vector_rank:
-            score += alpha / (rrf_constant + vector_rank[chunk_id])
+            score += vector_weight / (rrf_constant + vector_rank[chunk_id])
         if chunk_id in keyword_rank:
-            score += (1 - alpha) / (rrf_constant + keyword_rank[chunk_id])
+            score += keyword_weight / (rrf_constant + keyword_rank[chunk_id])
         item["hybrid_score"] = round(score, 6)
         item["match"] = {"vector_rank": vector_rank.get(chunk_id), "keyword_rank": keyword_rank.get(chunk_id)}
-    return sorted(merged.values(), key=lambda item: (-item["hybrid_score"], item["id"]))[:top_k]
+    ranked = sorted(merged.values(), key=lambda item: (-item["hybrid_score"], item["id"]))
+    results, duplicates = diversify(ranked, k)
+    return {"results": results, "retrieval": {
+        "mode": "+".join(succeeded), "requested_mode": mode, "warnings": errors,
+        "candidate_count": len(merged), "duplicates_removed": duplicates,
+        "returned_chunks": len(results), "documents": len({_document_id(h) for h in results}),
+        "document_ids": sorted(scope) if scope is not None else None,
+    }}

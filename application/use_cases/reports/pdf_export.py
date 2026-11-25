@@ -17,6 +17,7 @@ from reportlab.lib.units import cm
 from reportlab.pdfbase import pdfmetrics
 from reportlab.pdfbase.ttfonts import TTFont
 from reportlab.platypus import KeepTogether, Paragraph, SimpleDocTemplate, Spacer, Table, TableStyle
+from application.use_cases.reports.report_metadata import audit_tables, chart_data_table
 
 FONT_REGULAR = "QuartUnicode"
 FONT_BOLD = "QuartUnicodeBold"
@@ -144,6 +145,7 @@ def _build_table(
         [header] + body,
         colWidths=[column_width] * len(columns),
         repeatRows=1,
+        splitInRow=1,
         hAlign="LEFT",
     )
     table.setStyle(
@@ -190,7 +192,7 @@ def _chart_drawing(chart_spec: Dict[str, Any], regular: str) -> Drawing | None:
     drawing = Drawing(500, 245)
 
     if chart_type == "scatter":
-        points = [point for point in raw_data[:80] if isinstance(point, dict)]
+        points = [point for point in raw_data if isinstance(point, dict)]
         if not points:
             return None
         xs = [_number(point.get("x")) for point in points]
@@ -207,7 +209,7 @@ def _chart_drawing(chart_spec: Dict[str, Any], regular: str) -> Drawing | None:
         return drawing
 
     labels = chart_spec.get("labels") or list(range(len(raw_data)))
-    values = [_number(value) for value in raw_data[:12]]
+    values = [_number(value) for value in raw_data]
     labels = _short_labels(labels, len(values))
     if not values:
         return None
@@ -279,7 +281,7 @@ def report_to_pdf(report: Dict[str, Any]) -> bytes:
         f"Создан: {report.get('created_at', '—')}",
     ]
     story.extend(
-        [Paragraph(" · ".join(meta_parts), styles["ReportMeta"]), Spacer(1, 0.35 * cm)]
+        [Paragraph(_safe_text(" · ".join(meta_parts)), styles["ReportMeta"]), Spacer(1, 0.35 * cm)]
     )
 
     analysis_text = (report.get("analysis_text") or "").strip()
@@ -289,7 +291,10 @@ def report_to_pdf(report: Dict[str, Any]) -> bytes:
             story.append(Paragraph(_safe_text(line) or "&nbsp;", styles["Normal"]))
         story.append(Spacer(1, 0.35 * cm))
 
-    for table_spec in report.get("tables") or []:
+    for table_spec in [*(report.get("tables") or []), *audit_tables(report)]:
+        if table_spec.get("result_truncated"):
+            note = f"Неполная таблица: показано {len(table_spec.get('rows') or [])} из {table_spec.get('total_rows')} строк."
+            story.append(Paragraph(_safe_text(note), styles["ReportMeta"]))
         story.extend(
             _build_table(
                 str(table_spec.get("title") or "Таблица"),
@@ -302,15 +307,14 @@ def report_to_pdf(report: Dict[str, Any]) -> bytes:
 
     charts = report.get("charts") or []
     if charts:
-        story.append(Paragraph("Диаграммы", styles["Heading2"]))
-        for chart_spec in charts:
+        for chart_index, chart_spec in enumerate(charts):
             chart_title = chart_spec.get("title") or chart_spec.get("type") or "Диаграмма"
             drawing = _chart_drawing(chart_spec, regular)
             if drawing is None:
                 continue
             story.append(
                 KeepTogether(
-                    [
+                    ([Paragraph("Диаграммы", styles["Heading2"])] if chart_index == 0 else []) + [
                         Paragraph(_safe_text(chart_title), styles["Heading3"]),
                         Spacer(1, 0.1 * cm),
                         drawing,
@@ -318,6 +322,8 @@ def report_to_pdf(report: Dict[str, Any]) -> bytes:
                     ]
                 )
             )
+            data_table = chart_data_table(chart_spec)
+            story.extend(_build_table(data_table["title"], data_table["columns"], data_table["rows"], styles, bold))
 
     insights = report.get("insights") or []
     if insights:

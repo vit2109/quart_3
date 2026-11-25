@@ -45,6 +45,7 @@ class ReportService:
         chart_types: Optional[List[str]] = None,
         chart_metric: Optional[str] = None,
         filters: Optional[List[Dict[str, Any]]] = None,
+        include_research: bool = False,
     ) -> Dict[str, Any]:
         return await asyncio.to_thread(
             lambda: self._generate_blocking(
@@ -56,6 +57,7 @@ class ReportService:
                 chart_types=chart_types,
                 chart_metric=chart_metric,
                 filters=filters,
+                include_research=include_research,
             )
         )
 
@@ -70,6 +72,7 @@ class ReportService:
         chart_types: Optional[List[str]] = None,
         chart_metric: Optional[str] = None,
         filters: Optional[List[Dict[str, Any]]] = None,
+        include_research: bool = False,
     ) -> Dict[str, Any]:
         item = dataset_store.get_dataset(dataset_id)
         if not item:
@@ -80,11 +83,14 @@ class ReportService:
             raise ValidationError("report_type must be summary, full or executive")
 
         top_n = max(3, min(int(top_n or 10), 50))
+        auto_group = group_by is None
+        auto_metrics = metrics is None
         group_by = [c for c in (group_by or []) if c]
         metrics = [c for c in (metrics or []) if c]
-        chart_types = [c for c in (chart_types or ["bar", "histogram", "pie"]) if c in CHART_TYPES]
-        if not chart_types:
-            chart_types = ["bar", "histogram"]
+        requested_charts = ["bar", "histogram", "pie"] if chart_types is None else chart_types
+        if any(c not in CHART_TYPES for c in requested_charts):
+            raise ValidationError("Unknown chart type")
+        chart_types = list(dict.fromkeys(requested_charts))
 
         df = self.analysis._load(dataset_id)
         source_rows = df.height
@@ -102,17 +108,19 @@ class ReportService:
             if c not in numeric_cols and df[c].dtype in (pl.String, pl.Categorical, pl.Boolean, pl.Date, pl.Datetime)
         ]
 
-        if not group_by:
+        if auto_group:
             # Автовыбор: первая категориальная / строковая колонка
             if cat_cols:
                 group_by = [cat_cols[0]]
             elif df.columns:
                 group_by = [df.columns[0]]
 
-        if not metrics:
+        if auto_metrics:
             metrics = [c for c in numeric_cols if c not in group_by][:6]
         else:
             metrics = [c for c in metrics if c not in group_by]
+        if any(c not in numeric_cols for c in metrics):
+            raise ValidationError("Report metrics must be numeric")
 
         stats = self.analysis._statistics_from_df(df, dataset_id)
         tables: List[Dict[str, Any]] = []
@@ -188,7 +196,7 @@ class ReportService:
             tables.append(top_table)
 
         # Скрытые закономерности
-        patterns = self._hidden_patterns(df, group_by, metrics, numeric_cols)
+        patterns = self._hidden_patterns(df, group_by, metrics, numeric_cols) if include_research else {"rows": [], "insights": []}
         if patterns["rows"]:
             tables.append(
                 {
@@ -199,7 +207,7 @@ class ReportService:
             )
             insights.extend(patterns.get("insights") or [])
 
-        if report_type in {"full", "executive"}:
+        if include_research and report_type in {"full", "executive"}:
             corr = self.analysis._correlations_from_df(df, dataset_id, "pearson")
             corr_cols = corr.get("columns") or []
             matrix = corr.get("matrix") or {}
@@ -218,7 +226,7 @@ class ReportService:
                     }
                 )
 
-        if report_type == "full" and metrics:
+        if include_research and report_type == "full" and metrics:
             anomalies = self.analysis._detect_anomalies_from_df(
                 df, dataset_id, metrics[:5], contamination=0.05
             )
@@ -272,6 +280,9 @@ class ReportService:
                 "metrics": metrics,
                 "top_n": top_n,
                 "chart_types": chart_types,
+                "chart_metric": metric_for_charts,
+                "include_research": include_research,
+                "source_snapshot": {k: item.get(k) for k in ("content_hash", "updated_at", "selected_sheet")},
                 "filters": filter_specs,
                 "source_rows": source_rows,
                 "filtered_rows": filtered_rows,
@@ -315,9 +326,6 @@ class ReportService:
         metrics: List[str],
         top_n: int,
     ) -> Dict[str, Any]:
-        if not group_by:
-            return {"table": None, "rows": [], "top_tables": [], "insights": []}
-
         aggs: List[pl.Expr] = [pl.len().alias("count")]
         for m in metrics:
             aggs.extend(
@@ -329,13 +337,11 @@ class ReportService:
                 ]
             )
 
-        grouped = (
-            df.group_by(group_by)
-            .agg(aggs)
-            .sort("count", descending=True)
-        )
+        grouped = (df.group_by(group_by).agg(aggs).sort(
+            ["count", *group_by], descending=[True, *([False] * len(group_by))], nulls_last=True,
+        ) if group_by else df.select(aggs))
         total_rows = max(df.height, 1)
-        rows_raw = grouped.head(max(top_n * 3, 30)).to_dicts()
+        rows_raw = grouped.head(top_n * 2).to_dicts()
 
         display_cols = [*group_by, "count", "share_%"]
         for m in metrics:
@@ -353,16 +359,18 @@ class ReportService:
             rows.append(item)
 
         table = {
-            "title": f"Группировка по [{', '.join(group_by)}] (топ {min(len(rows), top_n * 2)})",
+            "title": f"Группировка по [{', '.join(group_by)}] (топ {min(len(rows), top_n * 2)})" if group_by else "Общие итоги",
             "columns": display_cols,
             "rows": rows[: top_n * 2],
+            "total_rows": grouped.height,
+            "result_truncated": grouped.height > top_n * 2,
         }
 
         top_tables: List[Dict[str, Any]] = []
         insights: List[str] = []
 
         # Концентрация
-        if rows:
+        if rows and group_by:
             top1 = rows[0]
             label = " / ".join(str(top1.get(g, "")) for g in group_by)
             insights.append(
@@ -374,13 +382,9 @@ class ReportService:
                     f"Высокая концентрация: топ-3 группы дают {round(top3_share, 1)}% всех строк."
                 )
 
-        for m in metrics:
+        for m in metrics if group_by else []:
             sort_key = f"{m}__sum"
-            ranked = sorted(
-                rows_raw,
-                key=lambda x: float(x.get(sort_key) or 0),
-                reverse=True,
-            )[:top_n]
+            ranked = grouped.sort([sort_key, *group_by], descending=[True, *([False] * len(group_by))], nulls_last=True).head(top_n).to_dicts()
             top_rows = []
             for r in ranked:
                 item = {k: _to_py(r.get(k)) for k in group_by}
@@ -447,36 +451,17 @@ class ReportService:
 
         # Сильные корреляции (неочевидные пары) — без numpy
         nums = [c for c in numeric_cols if c in df.columns][:12]
-        if len(nums) >= 2:
-            work = df.select(nums).drop_nulls()
-            if work.height >= 10:
-                for i, a in enumerate(nums):
-                    sa = work[a].cast(pl.Float64)
-                    mean_a = sa.mean()
-                    std_a = sa.std()
-                    if not std_a:
-                        continue
-                    for b in nums[i + 1 :]:
-                        sb = work[b].cast(pl.Float64)
-                        mean_b = sb.mean()
-                        std_b = sb.std()
-                        if not std_b:
-                            continue
-                        cov = ((sa - mean_a) * (sb - mean_b)).mean()
-                        if cov is None:
-                            continue
-                        num = float(cov) / (float(std_a) * float(std_b))
-                        if abs(num) >= 0.55:
-                            desc = f"Сильная связь между «{a}» и «{b}» (r={round(num, 3)})."
-                            rows.append(
-                                {
-                                    "Тип": "Корреляция",
-                                    "Описание": desc,
-                                    "Сила / значение": round(num, 3),
-                                }
-                            )
-                            if abs(num) >= 0.7:
-                                insights.append(desc)
+        for i, a in enumerate(nums):
+            for b in nums[i + 1 :]:
+                work = df.select([a, b]).drop_nulls()
+                if work.height < 10:
+                    continue
+                num = work.select(pl.corr(a, b)).item()
+                if num is not None and abs(num) >= 0.55:
+                    desc = f"Сильная связь между «{a}» и «{b}» (r={round(num, 3)})."
+                    rows.append({"Тип": "Корреляция", "Описание": desc, "Сила / значение": round(num, 3)})
+                    if abs(num) >= 0.7:
+                        insights.append(desc)
 
         # Редкие категории в group_by
         if group_by:

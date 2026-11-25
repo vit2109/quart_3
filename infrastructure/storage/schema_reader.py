@@ -48,15 +48,9 @@ def _read_preview(path: Path, sheet_name: str | None = None) -> pl.DataFrame:
     """Прочитать первые строки файла для определения схемы колонок."""
     suffix = path.suffix.lower()
     if suffix == ".csv":
-        return pl.read_csv(path, n_rows=50, ignore_errors=True, infer_schema_length=50)
+        return read_dataframe(path).head(50)
     if suffix == ".tsv":
-        return pl.read_csv(
-            path,
-            separator="\t",
-            n_rows=50,
-            ignore_errors=True,
-            infer_schema_length=50,
-        )
+        return read_dataframe(path).head(50)
     if suffix == ".json":
         try:
             return pl.read_json(path)
@@ -112,13 +106,12 @@ def _read_dataframe_uncached(path: Path, sheet_name: str | None = None) -> pl.Da
 
     suffix = path.suffix.lower()
     if suffix == ".csv":
-        return pl.read_csv(path, ignore_errors=True, infer_schema_length=1000)
+        return pl.read_csv(path, infer_schema_length=None)
     if suffix == ".tsv":
         return pl.read_csv(
             path,
             separator="\t",
-            ignore_errors=True,
-            infer_schema_length=1000,
+            infer_schema_length=None,
         )
     if suffix == ".json":
         try:

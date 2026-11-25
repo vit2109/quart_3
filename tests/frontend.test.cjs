@@ -32,15 +32,21 @@ async function environment(file, { elements = {}, fetch = async () => new Respon
     },
   });
   const cache = new Map();
+  const loading = new Map();
   async function load(filename) {
     filename = path.resolve(filename);
     if (cache.has(filename)) return cache.get(filename);
-    const module = new vm.SourceTextModule(await fs.readFile(filename, 'utf8'), { context, identifier: filename });
-    cache.set(filename, module);
-    await module.link((specifier, parent) => load(path.resolve(path.dirname(parent.identifier), specifier)));
-    return module;
+    if (!loading.has(filename)) loading.set(filename, (async () => {
+      const module = new vm.SourceTextModule(await fs.readFile(filename, 'utf8'), { context, identifier: filename });
+      cache.set(filename, module);
+      return module;
+    })());
+    return loading.get(filename);
   }
   const module = await load(`static/js/${file}`);
+  // Let the VM link the entire graph once. Linking dependencies independently
+  // races when sibling imports share a module or contain cycles.
+  await module.link((specifier, parent) => load(path.resolve(path.dirname(parent.identifier), specifier)));
   await module.evaluate();
   const core = cache.get(path.resolve('static/js/quart-core.js')).namespace;
   return { exports: module.namespace, core, document, window, storage };
@@ -56,7 +62,8 @@ function deferredFetch() {
 
 test('late dataset columns cannot overwrite the active dataset', async () => {
   const requests = deferredFetch();
-  const env = await environment('datasets-ui.js', requests);
+  const picker = new Element();
+  const env = await environment('datasets-ui.js', { ...requests, elements: { '#columnPicker': picker } });
   env.core.state.selectedDatasetId = 1;
   const old = env.exports.loadDatasetColumns(1);
   env.core.state.selectedDatasetId = 2;
@@ -65,7 +72,7 @@ test('late dataset columns cannot overwrite the active dataset', async () => {
   await current;
   requests.pending.get('/api/v1/datasets/1/columns')({ columns: [{ name: 'old', kind: 'string' }] });
   await old;
-  assert.equal(env.core.state.columnsDatasetId, 2);
+  assert.equal(env.core.state.columnsDatasetId, 2, picker.innerHTML);
   assert.equal(env.core.state.columns[0].name, 'new');
   assert.equal(env.core.state.columnsLoading, false);
 });
@@ -175,4 +182,49 @@ test('caller cancellation is preserved by the API client', async () => {
   const request = env.exports.api('/datasets/', { signal: controller.signal });
   controller.abort();
   await assert.rejects(request, error => error.name === 'AbortError');
+});
+
+test('unified selection keeps filters, model and chosen documents', async () => {
+  const env = await environment('analysis.js');
+  const filters = [{ column: 'region', op: 'eq', value: 'A' }];
+  const selection = env.exports.buildUnifiedSelection({
+    get: key => key === 'ai_model_path' ? ' chosen.gguf ' : null,
+    getAll: key => key === 'knowledge_document_ids' ? ['doc-1', 'doc-2'] : [],
+  }, filters);
+  assert.equal(selection.filters, filters);
+  assert.equal(selection.model_path, 'chosen.gguf');
+  assert.deepEqual(Array.from(selection.document_ids), ['doc-1', 'doc-2']);
+});
+
+test('failed unified calculation is visibly marked in the result', async () => {
+  const env = await environment('analysis.js');
+  const output = new Element();
+  env.exports.renderAnalysisResult(output, { calculation_status: 'failed', calculation_error: '<bad plan>',
+    answer: 'Не выполнено', dataset_id: 1, knowledge_sources: [], table_query: null });
+  assert.match(output.innerHTML, /role="alert"/);
+  assert.match(output.innerHTML, /&lt;bad plan&gt;/);
+  assert(!output.innerHTML.includes('<bad plan>'));
+});
+
+test('saved failed report keeps its status visible when reopened', async () => {
+  const env = await environment('reports.js');
+  const output = new Element();
+  env.exports.renderReportTables(output, { id: 1, name: 'Report', analysis_text: 'Calculation failed',
+    calculation_status: 'failed', calculation_error: '<bad plan>', tables: [], knowledge_sources: [] });
+  assert.match(output.innerHTML, /role="alert"/);
+  assert.match(output.innerHTML, /&lt;bad plan&gt;/);
+});
+
+test('LLM diagnostics show adaptation, search fallback and a truncated answer', async () => {
+  const env = await environment('quart-core.js');
+  const html = env.exports.renderLlmProcess({
+    inference: { adapted: true, output_truncated: true, input_tokens: 1200, output_tokens: 700, context_size: 2048, safety_tokens: 32 },
+    retrieval: { mode: 'keyword', warnings: ['<vector unavailable>'], candidate_count: 20, documents: 3, returned_chunks: 5 },
+  });
+  assert.match(html, /1200/);
+  assert.match(html, /2048/);
+  assert.match(html, /автоматически адаптирован/);
+  assert.match(html, /может быть неполным/);
+  assert.match(html, /&lt;vector unavailable&gt;/);
+  assert(!html.includes('<vector unavailable>'));
 });

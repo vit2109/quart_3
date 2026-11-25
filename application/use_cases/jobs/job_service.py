@@ -9,6 +9,7 @@ from typing import Any, Awaitable, Callable, Dict, Optional
 
 from core import db_state
 from infrastructure.storage import job_store
+from core.task_progress import progress_sink
 
 logger = logging.getLogger(__name__)
 
@@ -29,16 +30,17 @@ class JobService:
     async def submit(self, job_type: str, payload: Dict[str, Any], scheduled_job_id: Optional[int] = None) -> Dict[str, Any]:
         if job_type not in self._handlers:
             raise ValueError(f"Unknown job type: {job_type}")
-        run = job_store.create_run(job_type, payload, scheduled_job_id)
+        run = await asyncio.to_thread(job_store.create_run, job_type, payload, scheduled_job_id)
         asyncio.create_task(self._execute(run["id"], job_type, payload))
-        await self._mirror_run_to_pg(run)
+        # The optional PostgreSQL mirror must not delay delivery of the job ID.
+        asyncio.create_task(self._mirror_run_to_pg(run))
         return run
 
     async def get_run(self, run_id: str) -> Optional[Dict[str, Any]]:
-        return job_store.get_run(run_id)
+        return await asyncio.to_thread(job_store.get_run, run_id)
 
     async def list_runs(self, limit: int = 50) -> list[Dict[str, Any]]:
-        return job_store.list_runs(limit)
+        return await asyncio.to_thread(job_store.list_runs, limit)
 
     async def create_schedule(
         self,
@@ -95,7 +97,7 @@ class JobService:
         return schedule
 
     async def _execute(self, run_id: str, job_type: str, payload: Dict[str, Any]) -> None:
-        run = job_store.get_run(run_id) or {}
+        run = await asyncio.to_thread(job_store.get_run, run_id) or {}
         scheduled_job_id = run.get("scheduled_job_id")
         schedule = (
             job_store.get_schedule(int(scheduled_job_id))
@@ -103,11 +105,12 @@ class JobService:
             else None
         )
         now = datetime.now(timezone.utc).isoformat()
-        job_store.update_run(run_id, status="running")
+        await asyncio.to_thread(job_store.update_run, run_id, status="running")
+        progress_token = progress_sink.set(lambda info: job_store.update_run(run_id, progress=info))
         try:
             result = await self._handlers[job_type](payload)
             finished = datetime.now(timezone.utc).isoformat()
-            job_store.update_run(
+            await asyncio.to_thread(job_store.update_run,
                 run_id,
                 status="completed",
                 result=result,
@@ -119,7 +122,7 @@ class JobService:
             )
         except Exception as exc:
             finished = datetime.now(timezone.utc).isoformat()
-            job_store.update_run(
+            await asyncio.to_thread(job_store.update_run,
                 run_id,
                 status="failed",
                 error=str(exc),
@@ -129,6 +132,8 @@ class JobService:
             await self._notify_webhook(
                 schedule, run_id, job_type, "failed", payload, result=None, error=str(exc)
             )
+        finally:
+            progress_sink.reset(progress_token)
 
     async def _notify_webhook(
         self,
@@ -215,12 +220,13 @@ async def _handle_report_generate(payload: Dict[str, Any]) -> Dict[str, Any]:
     record = await ReportService().generate(
         int(payload["dataset_id"]),
         payload.get("report_type", "summary"),
-        group_by=payload.get("group_by") or [],
-        metrics=payload.get("metrics") or [],
+        group_by=payload.get("group_by"),
+        metrics=payload.get("metrics"),
         top_n=int(payload.get("top_n", 10)),
-        chart_types=payload.get("chart_types") or ["bar"],
+        chart_types=payload.get("chart_types", ["bar"]),
         chart_metric=payload.get("chart_metric"),
         filters=payload.get("filters") or [],
+        include_research=bool(payload.get("include_research", False)),
     )
     return {"report_id": record.get("id"), "name": record.get("name")}
 
@@ -269,7 +275,7 @@ async def _handle_ai_analyze(payload: Dict[str, Any]) -> Dict[str, Any]:
         dataset_id,
         question=payload.get("question"),
         save_report=bool(payload.get("save_report", True)),
-        include_correlations=bool(payload.get("include_correlations", True)),
+        include_correlations=bool(payload.get("include_correlations", False)),
         sample_rows=int(payload.get("sample_rows") or 12),
         filters=payload.get("filters"),
         group_by=payload.get("group_by"),
@@ -279,7 +285,22 @@ async def _handle_ai_analyze(payload: Dict[str, Any]) -> Dict[str, Any]:
 
 
 def register_default_handlers() -> None:
+    JobService.register("knowledge_ask", _handle_knowledge_ask)
     JobService.register("report_generate", _handle_report_generate)
     JobService.register("knowledge_ingest", _handle_knowledge_ingest)
     JobService.register("knowledge_reindex", _handle_knowledge_reindex)
     JobService.register("ai_analyze", _handle_ai_analyze)
+    JobService.register("unified_ask", _handle_unified_ask)
+
+
+async def _handle_knowledge_ask(payload: Dict[str, Any]) -> Dict[str, Any]:
+    from application.use_cases.knowledge.knowledge_service import KnowledgeService
+
+    return await KnowledgeService().ask(**payload)
+
+
+async def _handle_unified_ask(payload: Dict[str, Any]) -> Dict[str, Any]:
+    from application.use_cases.ai.unified_context_service import UnifiedContextService
+
+    options = {k: v for k, v in payload.items() if k not in {"dataset_id", "question", "background"}}
+    return await UnifiedContextService().ask(int(payload["dataset_id"]), payload["question"], **options)

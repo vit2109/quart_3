@@ -27,6 +27,7 @@ class SearchRequest(BaseModel):
         default=False,
         description="После поиска обработать найденные фрагменты через LLM",
     )
+    background: bool = False
 
 
 class AskRequest(BaseModel):
@@ -316,6 +317,12 @@ async def search_knowledge(body: SearchRequest, _user: ViewerDep):
     """Поиск по базе знаний; при with_llm=true — ответ через офлайн LLM (RAG)."""
     try:
         if body.with_llm:
+            if body.background:
+                from application.use_cases.jobs.job_service import JobService
+
+                run = await JobService().submit("knowledge_ask", body.model_dump(exclude={"background", "with_llm"}))
+                return {"status": "success", "data": {"job_id": run["id"],
+                        "llm_timeout": max(1, int(settings.LLM_TIMEOUT or 900))}}
             data = await _svc().ask(
                 body.query,
                 mode=body.mode,
@@ -336,6 +343,16 @@ async def search_knowledge(body: SearchRequest, _user: ViewerDep):
     except Exception as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     return {"status": "success", "data": data}
+
+
+@router.get("/search-jobs/{run_id}")
+async def knowledge_search_job(run_id: str, _user: ViewerDep):
+    from application.use_cases.jobs.job_service import JobService
+
+    run = await JobService().get_run(run_id)
+    if not run or run.get("job_type") != "knowledge_ask":
+        raise HTTPException(status_code=404, detail="Search job not found")
+    return {"status": "success", "data": run}
 
 
 @router.post("/ask")

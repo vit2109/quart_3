@@ -650,6 +650,14 @@
               </label>
               <p class="field-hint" id="aiHealthHint">Локальная LLM: проверка…</p>
             </div>
+            <div id="opt-knowledge-sources" hidden>
+              <label>
+                <span>Документы для режима «+ База знаний»</span>
+                <select id="analysisKnowledgeDocuments" name="knowledge_document_ids" multiple size="4"></select>
+              </label>
+              <p class="hint">Выберите до 50 документов. Без выбора поиск выполняется по всей базе знаний. Фильтры таблицы сохраняются.</p>
+              <button type="button" class="linkish" id="refreshAnalysisDocuments">Обновить документы</button>
+            </div>
             <div id="opt-sql" hidden>
               <label>
                 <span>SQL (только SELECT)</span>
@@ -711,7 +719,7 @@
               <span>Тип отчёта</span>
               <select name="report_type">
                 <option value="summary">Краткий — обзор и топ</option>
-                <option value="full">Полный — корреляции и аномалии</option>
+                <option value="full">Полный</option>
                 <option value="executive">Для руководства — сжатые выводы</option>
               </select>
             </label>
@@ -733,6 +741,7 @@
             <span>Метрики для агрегации</span>
             <button type="button" class="linkish" id="selectAllReportMetrics">Выбрать все числовые</button>
           </div>
+          <label class="column-chip"><input type="checkbox" name="include_research" /><span><strong>Дополнительный поиск закономерностей</strong><small>Корреляции и аномалии — только по отдельному выбору</small></span></label>
           <div class="column-picker" id="reportMetricPicker" role="group" aria-label="Метрики">
             <p class="column-picker-empty">Числовые колонки появятся здесь</p>
           </div>

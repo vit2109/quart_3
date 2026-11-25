@@ -147,6 +147,19 @@ export function renderResultWarningBanner(data) {
   return `<div class="result-warning" role="status">${escapeHtml(data.result_warning)}</div>`;
 }
 
+export function renderLlmProcess(data) {
+  const info = data?.inference;
+  const search = data?.retrieval;
+  let html = "";
+  if (info?.adapted) html += `<p class="result-meta">Контекст автоматически адаптирован под модель: подобраны объём данных и доступная длина ответа.</p>`;
+  if (info?.output_truncated) html += `<p class="result-warning">Ответ достиг лимита длины и может быть неполным. Для подробного пояснения задайте отдельный вопрос по нужному показателю.</p>`;
+  if (search?.warnings?.length) html += `<p class="result-warning">${search.warnings.map(escapeHtml).join(". ")}. Использован доступный способ поиска.</p>`;
+  const details = [];
+  if (search) details.push(`Поиск: ${escapeHtml(search.mode)} · кандидатов: ${escapeHtml(search.candidate_count ?? 0)} · документов: ${escapeHtml(search.documents ?? 0)} · фрагментов: ${escapeHtml(search.returned_chunks ?? 0)}`);
+  if (info) details.push(`Контекст: ${escapeHtml(info.input_tokens)} / ${escapeHtml(info.context_size)} токенов · лимит ответа: ${escapeHtml(info.output_tokens)} · резерв: ${escapeHtml(info.safety_tokens)}`);
+  return html + (details.length ? `<details><summary>Как сформирован ответ</summary><p class="result-meta">${details.join("<br>")}</p></details>` : "");
+}
+
 export async function checkHealth() {
   const el = $("#apiStatus");
   if (!el) return;

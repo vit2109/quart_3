@@ -83,16 +83,19 @@ def _parse_docx(path: Path, meta: Dict[str, Any]) -> Tuple[str, Dict[str, Any]]:
     doc = Document(str(path))
     parts: List[str] = []
 
-    for paragraph in doc.paragraphs:
-        text = paragraph.text.strip()
-        if text:
-            parts.append(text)
+    from docx.table import Table
+    from docx.text.paragraph import Paragraph
 
-    for table in doc.tables:
-        for row in table.rows:
-            cells = [cell.text.strip() for cell in row.cells if cell.text.strip()]
-            if cells:
-                parts.append(" | ".join(cells))
+    # Keep body order and empty cell positions for evidence and later extraction.
+    for element in doc.element.body.iterchildren():
+        if element.tag.endswith("}p"):
+            text = Paragraph(element, doc).text.strip()
+            if text:
+                parts.append(text)
+        elif element.tag.endswith("}tbl"):
+            table = Table(element, doc)
+            for row in table.rows:
+                parts.append(" | ".join(cell.text.strip() for cell in row.cells))
 
     for section in doc.sections:
         for block in (section.header, section.footer):
@@ -117,6 +120,7 @@ def _parse_pdf(path: Path, meta: Dict[str, Any]) -> Tuple[str, Dict[str, Any]]:
             pages.append(f"[Страница {i + 1}]\n{content}")
     meta["page_count"] = len(reader.pages)
     meta["parsed_pages"] = len(pages)
+    meta["requires_ocr"] = len(pages) < len(reader.pages)
     return "\n\n".join(pages), meta
 
 
@@ -130,6 +134,8 @@ def _parse_tabular(path: Path, meta: Dict[str, Any]) -> Tuple[str, Dict[str, Any
         lines.append(f"Строка {idx + 1}: " + " | ".join(parts))
     if df.height > 5000:
         lines.append(f"... ещё {df.height - 5000} строк не включено в превью")
+    meta["included_rows"] = min(df.height, 5000)
+    meta["rows_truncated"] = df.height > 5000
     return "\n".join(lines), meta
 
 
@@ -141,6 +147,8 @@ def parse_dataset_rows(dataset_path: Path, *, max_rows: int = 5000) -> Tuple[str
         "rows": df.height,
         "columns": list(df.columns),
         "filename": dataset_path.name,
+        "included_rows": min(df.height, max_rows),
+        "rows_truncated": df.height > max_rows,
     }
     lines: List[str] = []
     for idx, row in enumerate(df.head(max_rows).to_dicts()):

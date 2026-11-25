@@ -1,6 +1,6 @@
 /** Панель «Отчёты» (E22). */
 
-import { API, $, $$, api, ensureActiveDataset, escapeHtml, formatCell, state, toast } from "./quart-core.js";
+import { API, $, $$, api, ensureActiveDataset, escapeHtml, formatCell, state, toast, renderLlmProcess } from "./quart-core.js";
 import {
   applyFiltersToList,
   buildDefaultPeriodFilter,
@@ -89,6 +89,23 @@ export function renderReportTables(el, report) {
   state.currentReportId = report?.id ?? null;
   const toolbar = $("#reportToolbar");
   const toolbarTitle = $("#reportToolbarTitle");
+  const auditRows = [
+    ["Статус расчёта", report?.calculation_status],
+    ["Ошибка", report?.calculation_error],
+    ["Вопрос", report?.question],
+    ["Модель", report?.model],
+    ["Параметры", report?.selection],
+    ["Версия источника", report?.source_snapshot],
+    ["Охват контекста", report?.context_coverage],
+  ].filter(([, value]) => value != null).map(([key, value]) => ({ "Параметр": key, "Значение": formatCell(value) }));
+  const sources = report?.knowledge_sources || [];
+  const auditHtml = renderLlmProcess(report) +
+    (["failed", "unsupported"].includes(report?.calculation_status)
+      ? `<p class="result-error" role="alert">Расчёт не выполнен: ${escapeHtml(report.calculation_error || report.calculation_status)}</p>` : "") +
+    (auditRows.length ? renderTableBlock("Параметры и статус", ["Параметр", "Значение"], auditRows, { collapsible: true, defaultOpen: false }) : "") +
+    (sources.length ? renderTableBlock("Источники пояснения", ["Ссылка", "Документ", "Страница", "Текст"], sources.map((s) => ({
+      "Ссылка": s.source_id, "Документ": s.document_title, "Страница": s.page_number, "Текст": s.text || s.preview,
+    })), { collapsible: true, defaultOpen: false }) : "");
   if (toolbar) {
     toolbar.hidden = !state.currentReportId;
     if (toolbarTitle && state.currentReportId) {
@@ -99,7 +116,8 @@ export function renderReportTables(el, report) {
   if (report?.analysis_text && !(report?.tables || []).length) {
     el.innerHTML =
       `<p class="result-meta"><strong>${escapeHtml(report.name || `Отчёт #${report.id}`)}</strong> · AI</p>` +
-      renderCollapsibleSection("AI-анализ", `<article class="ai-narrative">${escapeHtml(report.analysis_text)}</article>`, true, "conclusions");
+      auditHtml + renderCollapsibleSection("AI-анализ", `<article class="ai-narrative">${escapeHtml(report.analysis_text)}</article>`, true, "conclusions");
+    initPaginatedTables(el);
     return;
   }
 
@@ -131,7 +149,8 @@ export function renderReportTables(el, report) {
       }
       const tableColumns = t.columns || [];
       const drillable = groupByCols.filter((col) => tableColumns.includes(col));
-      return renderTableBlock(title, tableColumns, t.rows || [], {
+      const coverage = t.result_truncated ? `<p class="result-meta">Показано ${(t.rows || []).length} из ${escapeHtml(formatCell(t.total_rows))} строк.</p>` : "";
+      return coverage + renderTableBlock(title, tableColumns, t.rows || [], {
         collapsible: true,
         defaultOpen: cls.defaultOpen,
         section: cls.section,
@@ -177,7 +196,7 @@ export function renderReportTables(el, report) {
       )
     : "";
 
-  el.innerHTML = meta + tableHtml + chartsHtml + insightsHtml + aiHtml;
+  el.innerHTML = meta + auditHtml + tableHtml + chartsHtml + insightsHtml + aiHtml;
   initPaginatedTables(el);
 
   if (charts.length) {
@@ -385,6 +404,7 @@ function setupReportsPanel({ listHasRows, setupFilterList }) {
       chart_types: $$('#reportChartTypes input[name="chart_type"]:checked').map((el) => el.value),
       chart_metric: String(fd.get("chart_metric") || "") || null,
       filters: collectFiltersFromList("#reportFilterList"),
+      include_research: fd.get("include_research") === "on",
     };
   }
 

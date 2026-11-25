@@ -1,7 +1,7 @@
 """REST-эндпоинты аналитических операций над наборами данных."""
 
 from fastapi import APIRouter, Depends, HTTPException, Query
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 from typing import List, Optional, Dict, Any
 from core.security import require_role
 from domain.entities.user import User, UserRole
@@ -22,7 +22,7 @@ class AIAnalyzeRequest(BaseModel):
         description="Вопрос или фокус анализа; если пусто — полный обзор",
     )
     save_report: bool = True
-    include_correlations: bool = True
+    include_correlations: bool = False
     sample_rows: int = Field(default=12, ge=3, le=30)
     filters: Optional[List[FilterSpec]] = None
     group_by: Optional[List[str]] = None
@@ -59,6 +59,7 @@ class NLQueryRequest(BaseModel):
     """Вопрос на естественном языке к табличным данным."""
 
     question: str = Field(min_length=3, max_length=2000)
+    filters: List[FilterSpec] = Field(default_factory=list)
 
 
 class StatisticsRequest(BaseModel):
@@ -147,11 +148,18 @@ class SqlQueryRequest(BaseModel):
 
 
 class UnifiedAskRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
     question: str = Field(min_length=3, max_length=2000)
     knowledge_top_k: int = Field(default=5, ge=1, le=15)
     include_table_query: bool = True
     include_knowledge: bool = True
     save_report: bool = False
+    filters: List[FilterSpec] = Field(default_factory=list)
+    group_by: List[str] = Field(default_factory=list)
+    aggregations: List[AggregationSpec] = Field(default_factory=list)
+    model_path: Optional[str] = None
+    document_ids: Optional[List[str]] = Field(default=None, max_length=50)
+    background: bool = False
 
 
 def _service() -> AnalysisService:
@@ -394,6 +402,7 @@ async def nl_query_dataset(
             dataset_id,
             body.question,
             user_email=current_user.email,
+            filters=[f.model_dump() for f in body.filters],
         )
         return {"status": "success", "data": result}
     except AppException:
@@ -489,6 +498,11 @@ async def unified_ask(
     from application.use_cases.ai.unified_context_service import UnifiedContextService
 
     try:
+        if body.background:
+            from application.use_cases.jobs.job_service import JobService
+
+            run = await JobService().submit("unified_ask", {**body.model_dump(exclude={"background"}), "dataset_id": dataset_id})
+            return {"status": "success", "data": {"job_id": run["id"], "dataset_id": dataset_id}}
         result = await UnifiedContextService().ask(
             dataset_id,
             body.question,
@@ -496,6 +510,11 @@ async def unified_ask(
             include_table_query=body.include_table_query,
             include_knowledge=body.include_knowledge,
             save_report=body.save_report,
+            filters=[f.model_dump() for f in body.filters],
+            group_by=body.group_by,
+            aggregations=[a.model_dump() for a in body.aggregations],
+            model_path=body.model_path,
+            document_ids=body.document_ids,
         )
         return {"status": "success", "data": result}
     except AppException:

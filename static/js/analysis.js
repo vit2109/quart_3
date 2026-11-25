@@ -9,6 +9,7 @@ import {
   formatCell,
   pretty,
   renderResultWarningBanner,
+  renderLlmProcess,
   state,
   toast,
 } from "./quart-core.js";
@@ -76,6 +77,14 @@ export function renderAnalysisResult(el, payload) {
   }
 
   const blocks = [];
+  blocks.push(renderLlmProcess(data));
+
+  if (["failed", "unsupported"].includes(data.calculation_status)) {
+    blocks.push(`<p class="result-error" role="alert">Расчёт не выполнен: ${escapeHtml(data.calculation_error || data.calculation_status)}</p>`);
+  }
+  if (data.context_coverage?.truncated) {
+    blocks.push(`<p class="result-meta">Контекст пояснения сокращён. Часть примеров, показателей или источников не передана модели; охват сохранён в отчёте.</p>`);
+  }
 
   if (data.result_warning) {
     blocks.push(renderResultWarningBanner(data));
@@ -192,6 +201,7 @@ export function renderAnalysisResult(el, payload) {
     }
     if (data.table_query?.rows?.length) {
       const tq = data.table_query;
+      if (tq.result_warning) blocks.push(renderResultWarningBanner(tq));
       blocks.push(
         renderTableBlock(
           "Табличный результат",
@@ -361,6 +371,29 @@ export function analysisFiltersPayload() {
   return collectFiltersFromList("#analysisFilterList");
 }
 
+export async function loadAnalysisDocuments() {
+  const picker = $("#analysisKnowledgeDocuments");
+  if (!picker) return;
+  const selected = new Set([...picker.selectedOptions].map((o) => o.value));
+  try {
+    const response = await api("/knowledge/documents", { timeoutMs: 15000 });
+    picker.innerHTML = (response?.data || []).map((doc) =>
+      `<option value="${escapeHtml(doc.id)}" ${selected.has(String(doc.id)) ? "selected" : ""}>${escapeHtml(doc.title || doc.filename || doc.id)}</option>`
+    ).join("");
+  } catch (error) { toast(error.message, true); }
+}
+
+export function buildUnifiedSelection(fd, filters) {
+  const docs = fd.getAll("knowledge_document_ids").map(String).filter(Boolean);
+  return {
+    filters,
+    group_by: $$('#analysisGroupPicker input[name="analysis_group_by"]:checked').map((el) => el.value),
+    aggregations: collectAnalysisAggregations("#analysisAggList"),
+    model_path: String(fd.get("ai_model_path") || "").trim() || null,
+    document_ids: docs.length ? docs : null,
+  };
+}
+
 export function setupMethodOptions() {
   const select = $("#analysisMethod");
   if (!select) return;
@@ -373,7 +406,7 @@ export function setupMethodOptions() {
       const el = $(sel);
       if (el) el.hidden = on;
     };
-    const filterMethods = ["explore", "timeseries", "pareto", "statistics", "correlations", "anomalies", "kpis", "compare", "ai"];
+    const filterMethods = ["explore", "timeseries", "pareto", "statistics", "correlations", "anomalies", "kpis", "compare", "ai", "nl-query"];
     hide("#opt-filters", !filterMethods.includes(method));
     hide("#opt-explore", !["explore", "pareto"].includes(method));
     hide("#opt-timeseries", method !== "timeseries");
@@ -397,6 +430,7 @@ export function setupMethodOptions() {
     hide("#opt-compare", method !== "compare");
     hide("#opt-nl-query", method !== "nl-query");
     hide("#opt-ai", method !== "ai");
+    hide("#opt-knowledge-sources", !["ai", "nl-query"].includes(method));
     hide("#opt-sql", method !== "sql");
     if (method === "explore") syncExploreModeUi();
     if (method === "ai") loadAiModels();
@@ -576,12 +610,13 @@ export async function runAnalysis(form, { signal } = {}) {
           include_knowledge: true,
           include_table_query: true,
           save_report: false,
+          ...buildUnifiedSelection(fd, filters),
         };
         options.timeoutMs = 900000;
         break;
       }
       path = `/analysis/nl-query/${datasetId}`;
-      options.json = { question };
+      options.json = { question, filters };
       options.timeoutMs = 900000;
       break;
     }
@@ -595,6 +630,8 @@ export async function runAnalysis(form, { signal } = {}) {
           include_knowledge: true,
           include_table_query: true,
           save_report: true,
+          background: true,
+          ...buildUnifiedSelection(fd, filters),
         };
         options.timeoutMs = 900000;
         break;
@@ -662,7 +699,7 @@ export async function pollAiJob(jobId, outEl, { signal, isCurrent = () => true }
     } else if (run.status === "running") {
       setResultMessage(
         outEl,
-        `AI-анализ выполняется (модель + генерация)… ${elapsed} с.`
+        `${run.progress?.message || "AI-анализ выполняется"}… ${elapsed} с.`
       );
     } else if (run.status === "completed") {
       return run.result || {};
@@ -793,6 +830,8 @@ function setupAnalysisPanel({ loadReports, listHasRows, setupFilterList }) {
 
   refreshAiHealth();
   loadAiModels();
+  loadAnalysisDocuments();
+  $("#refreshAnalysisDocuments")?.addEventListener("click", loadAnalysisDocuments);
 
   setupFilterList(
     "#analysisFilterList",

@@ -18,7 +18,7 @@ def test_build_plan_parses_llm_json():
     }
     svc = NLQueryService()
     svc.llm = MagicMock()
-    svc.llm.generate_text_sync = MagicMock(return_value=json.dumps(plan_json))
+    svc.llm.generate_context_sync = MagicMock(return_value={"text": json.dumps(plan_json), "context": {}, "inference": {}})
 
     schema = {"columns": [{"name": "region", "dtype": "Utf8"}, {"name": "amount", "dtype": "Int64"}], "rows": 10}
     plan = svc._build_plan("Сумма amount по region", schema)
@@ -26,4 +26,4 @@ def test_build_plan_parses_llm_json():
     assert plan.group_by == ["region"]
     assert plan.aggregations[0].alias == "total"
     assert plan.explanation == "сумма по регионам"
-    svc.llm.generate_text_sync.assert_called_once()
+    svc.llm.generate_context_sync.assert_called_once()
