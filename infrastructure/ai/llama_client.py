@@ -15,6 +15,7 @@ from infrastructure.ai.model_manager import (
     get_llama_cpp_model,
     get_transformers_pipeline,
     resolve_gguf_path,
+    transformers_model_name,
 )
 from infrastructure.ai.device_utils import cuda_available, device_info, resolve_llm_device
 from infrastructure.ai.model_config import (
@@ -56,6 +57,8 @@ class LocalLLMClient:
         return "auto"
 
     def _detect_backend(self) -> str:
+        if self._profile.selected_format == "transformers":
+            return "transformers"
         preferred = self._preferred_backend()
         if preferred == "llama_cpp":
             return "llama_cpp"
@@ -102,12 +105,7 @@ class LocalLLMClient:
 
         await asyncio.to_thread(get_transformers_pipeline, self._profile)
         self._backend = "transformers"
-        gguf = resolve_gguf_path(self._profile)
-        self._model_name = (
-            f"gguf:{gguf.name}"
-            if gguf.exists()
-            else self._profile.transformers_model_id
-        )
+        self._model_name = transformers_model_name(self._profile)
         return {
             "backend": "transformers",
             "model": self._model_name,
@@ -334,14 +332,9 @@ class LocalLLMClient:
             self._model_name = path.name
             return {"backend": "llama_cpp", "model": path.name, "profile": self.profile_name}
 
-        gguf = resolve_gguf_path(self._profile)
         get_transformers_pipeline(self._profile)
         self._backend = "transformers"
-        self._model_name = (
-            f"gguf:{gguf.name}"
-            if gguf.exists()
-            else self._profile.transformers_model_id
-        )
+        self._model_name = transformers_model_name(self._profile)
         return {
             "backend": "transformers",
             "model": self._model_name,

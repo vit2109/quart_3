@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
+from pathlib import Path
 from typing import Literal, Optional
 
 from core.config import settings
@@ -18,6 +19,7 @@ class ModelProfileConfig:
     llama_gguf_file: str
     llama_hf_repo: str
     llama_models_dir: str
+    selected_format: str | None = None
 
     @property
     def cache_key(self) -> str:
@@ -59,10 +61,13 @@ def profile_with_override(
     *,
     llama_model_path: Optional[str] = None,
 ) -> ModelProfileConfig:
-    """Профиль с переопределением пути к GGUF (выбор модели из UI)."""
+    """Профиль для явно выбранной локальной модели."""
     base = resolve_model_profile(name)
     if not llama_model_path:
         return base
-    from dataclasses import replace
-
-    return replace(base, llama_model_path=llama_model_path)
+    if Path(llama_model_path).is_dir():
+        return replace(
+            base, llama_model_path=None, transformers_model_id=llama_model_path,
+            selected_format="transformers",
+        )
+    return replace(base, llama_model_path=llama_model_path, selected_format="gguf")

@@ -152,6 +152,7 @@ def upsert_chunks(
     texts: List[str],
     metadatas: Optional[List[Dict[str, Any]]] = None,
     batch_size: int = UPSERT_BATCH_SIZE,
+    pause_ms: Optional[int] = None,
 ) -> None:
     """Добавить или обновить фрагменты с эмбеддингами (пакетами)."""
     if not ids:
@@ -159,6 +160,8 @@ def upsert_chunks(
     collection = get_collection(collection_name)
     meta_list = metadatas or [{} for _ in ids]
     total = len(ids)
+    if pause_ms is None:
+        pause_ms = int(settings.KNOWLEDGE_INDEX_PAUSE_MS or 0)
     for start in range(0, total, batch_size):
         end = min(start + batch_size, total)
         batch_ids = ids[start:end]
@@ -185,9 +188,7 @@ def upsert_chunks(
             collection_name,
         )
         del embeddings
-        gc.collect()
-        pause_ms = int(getattr(settings, "KNOWLEDGE_INDEX_PAUSE_MS", 0) or 0)
-        if pause_ms > 0:
+        if pause_ms > 0 and end < total:
             time.sleep(pause_ms / 1000.0)
 
 

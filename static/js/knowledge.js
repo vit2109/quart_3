@@ -21,27 +21,50 @@ function setResult(el, message, isError = false) {
   el.innerHTML = `<p class="${isError ? "result-error" : "result-placeholder"}">${escapeHtml(message)}</p>`;
 }
 
+function formatDuration(seconds) {
+  if (!Number.isFinite(seconds)) return "";
+  const total = Math.max(0, Math.round(seconds));
+  return total < 60 ? `${total} с` : `${Math.floor(total / 60)} мин ${total % 60} с`;
+}
+
+function sourceLocation(metadata) {
+  const meta = metadata || {};
+  const row = meta.row_number;
+  const rows = row == null ? "" : meta.row_end > row ? `строки ${row}–${meta.row_end}` : `строка ${row}`;
+  const date = meta.document_date ? `дата документа ${meta.document_date}` : "";
+  return [meta.section_title, meta.page_number ? `стр. ${meta.page_number}` : "", rows, date]
+    .filter(Boolean).join(" · ");
+}
+
+function runStatus(run, fallback) {
+  const pending = ["queued", "pending"].includes(run.status);
+  const seconds = run.duration_seconds ?? (Date.now() - Date.parse(run.started_at || run.created_at)) / 1000;
+  const elapsed = formatDuration(seconds);
+  const { current, total } = run.progress || {};
+  const counted = Number.isFinite(current) && Number.isFinite(total) && total > 0;
+  const message = pending ? "В очереди" : run.progress?.message || fallback;
+  const info = [message, counted ? `${current} из ${total} фрагментов` : "", elapsed].filter(Boolean).join(" · ");
+  const bar = counted ? ` max="${total}" value="${current}"` : "";
+  return `<p class="result-meta">${escapeHtml(info)}</p><progress aria-label="Ход выполнения"${bar}></progress>`;
+}
+
+const chunkPageSize = 30;
+let chunkOffset = 0;
+let chunkRequest = 0;
+
 async function refreshStats() {
   const box = $("#knowledgeStats");
   if (!box) return;
   try {
-    const [statsRes, healthRes] = await Promise.all([
-      q().api("/knowledge/stats"),
-      q().api("/knowledge/chroma-health").catch(() => null),
-    ]);
+    const statsRes = await q().api("/knowledge/stats");
     const d = statsRes?.data || {};
-    const health = healthRes?.data || {};
-    const healthLabel =
-      health.ok === true
-        ? `<span class="health-ok">Chroma: OK</span>`
-        : health.ok === false
-          ? `<span class="result-error">Chroma: повреждена</span>`
-          : "";
+    const healthLabel = d.vector?.error
+      ? `<span class="result-error">Векторный индекс недоступен: ${escapeHtml(d.vector.error)}</span>`
+      : "";
     box.innerHTML =
       `<span>Документов: <strong>${d.documents ?? 0}</strong></span>` +
       `<span>Фрагментов: <strong>${d.chunks?.chunks_total ?? 0}</strong></span>` +
-      `<span>Векторов: <strong>${d.vector?.vector_count ?? 0}</strong></span>` +
-      `<span>Модель: <strong>${escapeHtml(d.embedding_model || "—")}</strong></span>` +
+      `<span>Векторов: <strong>${d.vector?.vector_count ?? "—"}</strong></span>` +
       healthLabel;
   } catch (err) {
     box.innerHTML = `<span class="result-error">${escapeHtml(err.message)}</span>`;
@@ -73,7 +96,7 @@ async function loadDocuments() {
       const prev = searchDoc.value;
       searchDoc.innerHTML =
         `<option value="">Во всей базе знаний</option>` +
-        items.map((d) => `<option value="${escapeHtml(d.id)}">${escapeHtml(d.title || d.id)}</option>`).join("");
+        items.filter((d) => d.chunk_count > 0).map((d) => `<option value="${escapeHtml(d.id)}">${escapeHtml(d.title || d.id)}</option>`).join("");
       if (prev) searchDoc.value = prev;
     }
     if (!items.length) {
@@ -87,14 +110,24 @@ async function loadDocuments() {
           const dsLink = dsId
             ? `<button type="button" class="btn-sm btn-ghost" data-open-dataset="${escapeHtml(String(dsId))}">Набор #${escapeHtml(String(dsId))}</button>`
             : "";
+          const status = d.index_status === "running" ? "Индексация выполняется"
+            : d.index_status === "failed" ? (d.chunk_count > 0 ? "Ошибка переиндексации · прежние фрагменты доступны" : "Ошибка индексации")
+              : d.chunk_count > 0 ? "Готов к поиску" : "Ожидает индексации";
+          const details = [status, d.chunk_count ? `${d.chunk_count} фрагм.` : "",
+            formatDuration(d.index_duration_seconds), sourceLocation(d),
+            d.extra?.requires_ocr ? "Часть страниц требует распознавания" : "",
+            d.extra?.chunks_truncated || d.extra?.truncated || d.extra?.rows_truncated ? "Индекс создан для части документа" : "",
+          ].filter(Boolean).join(" · ");
           return `
       <li>
         <div>
           <strong>${escapeHtml(d.title || d.id)}</strong>
-          <div class="meta">${escapeHtml(d.filename || "")} · ${escapeHtml(d.source_type || "")} · фрагментов: ${d.chunk_count || 0}${d.chunk_count === 0 ? " · <span class=\"result-error\">не проиндексирован</span>" : ""}${dsLink ? ` · ${dsLink}` : ""}</div>
+          <div class="meta">${escapeHtml(d.filename || "")} · ${escapeHtml(details)} ${dsLink}</div>
+          ${d.index_error ? `<p class="result-error">${escapeHtml(d.index_error)}</p>` : ""}
         </div>
         <div class="list-actions">
-          ${d.chunk_count === 0 ? `<button type="button" class="btn-sm" data-reindex-doc="${escapeHtml(d.id)}">Переиндексировать</button>` : ""}
+          <button type="button" class="btn-sm" data-list-doc="${escapeHtml(d.id)}"${d.chunk_count ? "" : " disabled"}>Фрагменты</button>
+          <button type="button" class="btn-sm" data-reindex-doc="${escapeHtml(d.id)}"${d.index_status === "running" ? " disabled" : ""}>${d.chunk_count ? "Переиндексировать" : "Индексировать"}</button>
           <button type="button" class="btn-sm btn-danger" data-del-doc="${escapeHtml(d.id)}">Удалить</button>
         </div>
       </li>`;
@@ -106,21 +139,33 @@ async function loadDocuments() {
   }
 }
 
-async function loadChunks() {
+async function loadChunks(offset = chunkOffset) {
   const list = $("#knowledgeChunkList");
   const count = $("#knowledgeChunkCount");
   const docId = $("#knowledgeDocFilter")?.value || "";
   const query = $("#knowledgeChunkQuery")?.value?.trim() || "";
   if (!list) return;
+  const request = ++chunkRequest;
+  const pages = $("#knowledgeChunkPages");
+  if (pages) pages.hidden = true;
   list.innerHTML = `<li class="empty">Загрузка…</li>`;
   try {
-    const params = new URLSearchParams({ limit: "30", offset: "0" });
+    const params = new URLSearchParams({ limit: String(chunkPageSize), offset: String(offset) });
     if (docId) params.set("document_id", docId);
     if (query) params.set("q", query);
     const res = await q().api(`/knowledge/chunks?${params}`);
+    if (request !== chunkRequest) return;
     const data = res?.data || {};
     const items = data.items || [];
-    if (count) count.textContent = String(data.total ?? items.length);
+    const total = data.total ?? items.length;
+    if (!items.length && offset > 0) return loadChunks(Math.max(0, offset - chunkPageSize));
+    chunkOffset = offset;
+    if (count) count.textContent = items.length ? `${offset + 1}–${offset + items.length} из ${total}` : "0";
+    if (pages) {
+      pages.hidden = total <= chunkPageSize;
+      $("#knowledgeChunkPrev").disabled = offset === 0;
+      $("#knowledgeChunkNext").disabled = offset + items.length >= total;
+    }
     if (!items.length) {
       list.innerHTML = `<li class="empty">Фрагменты не найдены</li>`;
       return;
@@ -131,7 +176,7 @@ async function loadChunks() {
       <li>
         <div>
           <strong>${escapeHtml(c.document_title || c.id)}</strong>
-          <div class="meta">#${escapeHtml(c.id)} · ${c.char_count || 0} симв.</div>
+          <div class="meta">${escapeHtml([c.metadata?.filename, sourceLocation(c.metadata), `${c.char_count || 0} симв.`].filter(Boolean).join(" · "))}</div>
           <p class="chunk-preview">${escapeHtml((c.text || "").slice(0, 180))}${(c.text || "").length > 180 ? "…" : ""}</p>
         </div>
         <div class="list-actions">
@@ -142,26 +187,24 @@ async function loadChunks() {
       )
       .join("");
   } catch (err) {
-    list.innerHTML = `<li class="empty">${escapeHtml(err.message)}</li>`;
+    if (request === chunkRequest) list.innerHTML = `<li class="empty">${escapeHtml(err.message)}</li>`;
   }
 }
 
 function renderSearchResults(data) {
   const out = $("#knowledgeSearchOutput");
   const results = data?.results || [];
-  if (!results.length) {
-    setResult(out, "Ничего не найдено");
-    return;
-  }
-  out.innerHTML = (q().renderLlmProcess?.(data) || "") + results
-    .map(
-      (r, i) => `
+  out.innerHTML = (q().renderLlmProcess?.(data) || "") +
+    (results.length ? results.map(renderSearchHit).join("") : '<p class="result-placeholder">Ничего не найдено</p>');
+}
+
+function renderSearchHit(r) {
+  const meta = r.metadata || {};
+  return `
     <div class="search-hit">
-      <p class="result-meta">#${i + 1} · score ${escapeHtml(String(r.hybrid_score ?? r.vector_score ?? 0))} · ${escapeHtml(r.metadata?.document_title || r.id)}</p>
+      <p class="result-meta">${escapeHtml([meta.document_title || meta.filename || r.id, sourceLocation(meta)].filter(Boolean).join(" · "))}</p>
       <p>${escapeHtml(r.text || "")}</p>
-    </div>`
-    )
-    .join("");
+    </div>`;
 }
 
 function renderAskResult(data) {
@@ -169,21 +212,19 @@ function renderAskResult(data) {
   const sources = (data?.sources || [])
     .map(
       (s) =>
-        `<li><strong>[${escapeHtml(s.source_id || String(s.rank))}] ${escapeHtml(s.document_title || s.chunk_id)}</strong>${s.section_title ? ` · ${escapeHtml(s.section_title)}` : ""}${s.page_number ? ` · стр. ${escapeHtml(String(s.page_number))}` : ""} — ${escapeHtml(s.excerpt || s.preview || "")}</li>`
+        `<li><strong>[${escapeHtml(s.source_id || String(s.rank))}] ${escapeHtml(s.document_title || s.chunk_id)}</strong>${sourceLocation(s) ? ` · ${escapeHtml(sourceLocation(s))}` : ""} — ${escapeHtml(s.excerpt || s.preview || "")}</li>`
     )
     .join("");
   const hits = data?.search?.results || [];
   const rawBlock =
     hits.length > 0
-      ? `<details class="search-raw-details"${data.llm_status === "failed" || data.llm_status === "timeout" ? " open" : ""}><summary>Найденные фрагменты (${hits.length})</summary>${hits
-          .map(
-            (r, i) =>
-              `<div class="search-hit"><p class="result-meta">#${i + 1} · score ${escapeHtml(String(r.hybrid_score ?? r.vector_score ?? 0))}</p><p>${escapeHtml(r.text || "")}</p></div>`
-          )
-          .join("")}</details>`
+      ? `<details class="search-raw-details"${data.llm_status === "failed" || data.llm_status === "timeout" ? " open" : ""}><summary>Найденные фрагменты (${hits.length})</summary>${hits.map(renderSearchHit).join("")}</details>`
       : "";
   out.innerHTML =
     `<p class="result-meta">${data.llm_status === "failed" || data.llm_status === "timeout" ? "Результаты поиска без ответа LLM" : "Ответ LLM на основе поиска"}</p>` +
+    ([data.model, formatDuration(data.duration_seconds)].some(Boolean)
+      ? `<p class="result-meta">${escapeHtml([data.model, formatDuration(data.duration_seconds)].filter(Boolean).join(" · "))}</p>`
+      : "") +
     (data.result_warning ? `<p class="result-warning" role="status">${escapeHtml(data.result_warning)}</p>` : "") +
     (q().renderLlmProcess?.(data) || "") +
     `<article class="ai-narrative">${escapeHtml(data.answer || "")}</article>` +
@@ -196,10 +237,10 @@ async function pollSearchAnswer(jobId, out, timeoutSeconds) {
   for (;;) {
     const response = await q().api(`/knowledge/search-jobs/${encodeURIComponent(jobId)}`, { timeoutMs: 60000 });
     const run = response?.data || {};
-    if (run.status === "completed") return run.result || {};
+    if (run.status === "completed") return { ...(run.result || {}), duration_seconds: run.duration_seconds };
     if (run.status === "failed") throw new Error(run.error || "Обработка запроса завершилась с ошибкой");
-    setResult(out, `${run.progress?.message || "Ожидание обработки запроса"}…`);
-    if (Date.now() >= deadline) throw new Error("Превышено время ожидания задачи. Проверьте её состояние во вкладке задач.");
+    if (out) out.innerHTML = runStatus(run, "Ожидание обработки запроса");
+    if (Date.now() >= deadline) throw new Error("Превышено время ожидания ответа.");
     await new Promise((resolve) => setTimeout(resolve, 2000));
   }
 }
@@ -210,6 +251,12 @@ function setupDropzone() {
   const nameEl = $("#knowledgeFileName");
   if (!zone || !input) return;
   zone.addEventListener("click", () => input.click());
+  zone.addEventListener("keydown", (event) => {
+    if (event.key === "Enter" || event.key === " ") {
+      event.preventDefault();
+      input.click();
+    }
+  });
   input.addEventListener("change", () => {
     if (input.files?.[0]) nameEl.textContent = input.files[0].name;
   });
@@ -238,45 +285,112 @@ function setupDropzone() {
 }
 
 function loadKnowledgePanel() {
-  refreshStats();
-  loadDocuments();
-  loadChunks();
+  return Promise.all([refreshStats(), loadDocuments(), loadChunks()]);
 }
 
-async function pollKnowledgeJob(jobId, attempts = 60) {
-  for (let i = 0; i < attempts; i += 1) {
-    await new Promise((r) => setTimeout(r, 3000));
+const indexTasks = new Map();
+
+function renderIndexTasks() {
+  const box = $("#knowledgeTasks");
+  if (!box) return;
+  const all = [...indexTasks.values()].reverse();
+  const tasks = all.filter(t => t.active).concat(all.filter(t => !t.active).slice(0, 5));
+  box.innerHTML = tasks.map(({ label, run, active }) => {
+    const failed = run.status === "failed";
+    const result = run.result || {};
+    const summary = failed
+      ? run.error || "Индексация не удалась"
+      : `Индексация завершена · ${result.chunks_indexed ?? 0} фрагм.`;
+    const final = [summary, formatDuration(run.duration_seconds)].filter(Boolean).join(" · ");
+    return `<div class="knowledge-task"><strong>${escapeHtml(label)}</strong>${
+      active ? runStatus(run, "Индексация") :
+        `<p class="${failed ? "result-error" : "result-meta"}">${escapeHtml(final)}</p>`
+    }</div>`;
+  }).join("");
+}
+
+async function pollKnowledgeJob(jobId, label, initial = { status: "pending" }) {
+  if (indexTasks.has(jobId)) return;
+  const task = { label, run: initial, active: true };
+  indexTasks.set(jobId, task);
+  renderIndexTasks();
+  let errors = 0;
+  while (errors < 5) {
     try {
-      const res = await q().api(`/jobs/runs/${jobId}`);
-      const status = res?.data?.status;
-      if (status === "completed") {
-        const chunks = res?.data?.result?.chunks_indexed;
-        q().toast(`Индексация завершена${chunks != null ? `: ${chunks} фрагм.` : ""}`);
-        try {
-          await q().api("/knowledge/refresh-chroma", { method: "POST" });
-        } catch {
-          /* stats refresh below */
-        }
-        await refreshStats();
-        await loadDocuments();
-        await loadChunks();
-        return;
-      }
-      if (status === "failed") {
-        q().toast(res?.data?.error || "Индексация не удалась", true);
+      const { data: run } = await q().api(`/jobs/runs/${encodeURIComponent(jobId)}`);
+      errors = 0;
+      task.run = run;
+      task.active = !["completed", "failed"].includes(run.status);
+      renderIndexTasks();
+      if (!task.active) {
+        await loadKnowledgePanel();
         return;
       }
     } catch {
-      /* retry */
+      errors++;
     }
+    await new Promise((r) => setTimeout(r, 2500));
   }
-  q().toast("Индексация ещё выполняется — проверьте вкладку «Задачи»", false);
+  indexTasks.delete(jobId);
+  renderIndexTasks();
+  q().toast("Не удалось получить статус индексации. Обновите список документов.", true);
+}
+
+async function restoreIndexTasks() {
+  try {
+    const { data } = await q().api("/jobs/runs?limit=30");
+    for (const run of [...data].reverse()) {
+      if (!["knowledge_ingest", "knowledge_reindex", "knowledge_ingest_dataset"].includes(run.job_type) || indexTasks.has(run.id)) continue;
+      const payload = run.payload || {};
+      const label = payload.filename || (payload.dataset_id ? `Датасет #${payload.dataset_id}` : "Переиндексация документа");
+      if (["completed", "failed"].includes(run.status)) {
+        indexTasks.set(run.id, { label, run, active: false });
+      } else {
+        void pollKnowledgeJob(run.id, label, run);
+      }
+    }
+    renderIndexTasks();
+  } catch {
+    // У читателя базы знаний нет доступа к очереди индексации.
+  }
+}
+
+async function updateModelField() {
+  const field = $("#knowledgeModelField");
+  if (!field) return;
+  field.hidden = !$("#knowledgeSearchWithLlm").checked;
+  const select = $("#knowledgeModelSelect");
+  if (field.hidden || select.dataset.loaded || select.disabled) return;
+  const hint = $("#knowledgeModelHint");
+  select.disabled = true;
+  try {
+    const { data: models } = await q().api("/knowledge/models");
+    for (const model of models) {
+      const label = `${model.label || model.name} · ${model.type === "gguf" ? "GGUF" : "Transformers"}`;
+      select.add(new Option(label, model.path));
+    }
+    hint.textContent = models.length ? "" : "Локальные модели для выбора не найдены.";
+    select.dataset.loaded = "1";
+  } catch {
+    hint.textContent = "Список моделей недоступен. Можно использовать настройки сервера.";
+  } finally {
+    select.disabled = false;
+  }
+}
+
+async function submitDatasetIndex(datasetId) {
+  const { data } = await q().api(`/knowledge/documents/ingest-dataset/${datasetId}`, {
+    method: "POST", json: { background: true },
+  });
+  q().toast(`Датасет #${datasetId} поставлен в очередь индексации`);
+  void pollKnowledgeJob(data.job_id, `Датасет #${datasetId}`);
 }
 
 function setupKnowledge() {
   if (!$("#panel-knowledge")) return;
 
   setupDropzone();
+  $("#knowledgeSearchWithLlm")?.addEventListener?.("change", updateModelField);
 
   $("#knowledgeUploadForm")?.addEventListener("submit", async (e) => {
     e.preventDefault();
@@ -286,74 +400,37 @@ function setupKnowledge() {
       q().toast("Выберите файл", true);
       return;
     }
-    const sizeKb = Math.round(file.size / 1024);
-    const bgCheckbox = $("#knowledgeBackground");
-    if (bgCheckbox && !bgCheckbox.checked) {
-      bgCheckbox.checked = true;
-      q().toast("Включена фоновая индексация (безопасный режим)", false);
-    }
-    if (file.size >= 5 * 1024 * 1024) {
-      const ok = window.confirm(
-        `Файл ${(file.size / (1024 * 1024)).toFixed(1)} МБ. Индексация загрузит модель эмбеддингов (~500 МБ RAM). Продолжить?`
-      );
-      if (!ok) return;
-    }
+    const submit = form.querySelector('[type="submit"]');
+    if (submit.disabled) return;
     const body = new FormData();
     body.append("file", file);
     if (form.title.value.trim()) body.append("title", form.title.value.trim());
     if (form.description.value.trim()) body.append("description", form.description.value.trim());
-    const background = $("#knowledgeBackground")?.checked;
-    const uploadUrl = background
-      ? "/knowledge/documents/upload?background=true"
-      : "/knowledge/documents/upload";
+    if (form.elements.document_date.value) body.append("document_date", form.elements.document_date.value);
+    submit.disabled = true;
     try {
-      if (background) {
-        q().toast("Файл поставлен в очередь индексации…");
-      } else {
-        q().toast("Индексация… Первая загрузка модели эмбеддингов может занять 1–3 мин.", false);
-      }
-      const res = await q().api(uploadUrl, { method: "POST", body, timeoutMs: 600000 });
-      if (background && res?.data?.job_id) {
-        q().toast(`Задача ${res.data.job_id.slice(0, 8)}… в очереди`);
-        pollKnowledgeJob(res.data.job_id);
-      } else {
-        const truncated = res?.data?.truncated;
-        const msg = truncated
-          ? `Проиндексировано ${res?.data?.chunks_indexed ?? "—"} фрагм. (лимит, файл обрезан)`
-          : `Проиндексировано фрагментов: ${res?.data?.chunks_indexed ?? "—"}`;
-        q().toast(msg, Boolean(truncated));
-      }
+      const { data } = await q().api("/knowledge/documents/upload?background=true", {
+        method: "POST", body, timeoutMs: 600000,
+      });
+      void pollKnowledgeJob(data.job_id, file.name);
       form.reset();
       $("#knowledgeFileName").textContent = "Файл не выбран";
-      await refreshStats();
-      await loadDocuments();
-      await loadChunks();
     } catch (err) {
-      let msg = err.message;
-      if (err.details?.existing_id && (err.details?.chunk_count ?? 0) === 0) {
-        msg += " Нажмите «Переиндексировать» в списке документов.";
-      }
-      q().toast(msg, true);
+      q().toast(err.message, true);
+    } finally {
+      submit.disabled = false;
     }
   });
 
   $("#knowledgeDatasetForm")?.addEventListener("submit", async (e) => {
     e.preventDefault();
-    const datasetId = Number(q().state?.selectedDatasetId || $("#knowledgeDatasetId")?.value);
+    const datasetId = Number(q().state?.selectedDatasetId);
     if (!datasetId) {
       q().toast("Выберите активный набор в шапке", true);
       return;
     }
     try {
-      const res = await q().api(`/knowledge/documents/ingest-dataset/${datasetId}`, {
-        method: "POST",
-        json: {},
-        timeoutMs: 600000,
-      });
-      q().toast(`Датасет #${datasetId}: фрагментов ${res?.data?.chunks_indexed ?? "—"}`);
-      await refreshStats();
-      await loadDocuments();
-      await loadChunks();
+      await submitDatasetIndex(datasetId);
     } catch (err) {
       q().toast(err.message, true);
     }
@@ -389,6 +466,7 @@ function setupKnowledge() {
           document_id: $("#knowledgeSearchDoc")?.value || null,
           with_llm: withLlm,
           background: withLlm,
+          model_path: withLlm ? $("#knowledgeModelSelect")?.value || null : null,
         },
         timeoutMs: 120000,
       });
@@ -409,14 +487,7 @@ function setupKnowledge() {
   });
 
   $("#refreshKnowledge")?.addEventListener("click", async () => {
-    try {
-      await q().api("/knowledge/refresh-chroma", { method: "POST" });
-    } catch {
-      /* fallback to stats-only refresh */
-    }
-    await refreshStats();
-    await loadDocuments();
-    await loadChunks();
+    await Promise.all([loadKnowledgePanel(), restoreIndexTasks()]);
   });
 
   $("#repairChroma")?.addEventListener("click", async () => {
@@ -450,25 +521,32 @@ function setupKnowledge() {
     }
   });
 
-  $("#knowledgeFilterBtn")?.addEventListener("click", () => loadChunks());
-  $("#knowledgeDocFilter")?.addEventListener("change", () => loadChunks());
+  $("#knowledgeFilterBtn")?.addEventListener("click", () => loadChunks(0));
+  $("#knowledgeDocFilter")?.addEventListener("change", () => loadChunks(0));
+  $("#knowledgeChunkPrev")?.addEventListener("click", () => loadChunks(Math.max(0, chunkOffset - chunkPageSize)));
+  $("#knowledgeChunkNext")?.addEventListener("click", () => loadChunks(chunkOffset + chunkPageSize));
 
   $("#knowledgeDocList")?.addEventListener("click", async (e) => {
+    const fragments = e.target.closest("[data-list-doc]");
+    if (fragments) {
+      $("#knowledgeDocFilter").value = fragments.dataset.listDoc;
+      await loadChunks(0);
+      return;
+    }
     const reindexBtn = e.target.closest("[data-reindex-doc]");
     if (reindexBtn) {
       const docId = reindexBtn.dataset.reindexDoc;
       try {
-        q().toast("Переиндексация… Это может занять несколько минут.", false);
-        const res = await q().api(`/knowledge/documents/${docId}/reindex`, {
+        reindexBtn.disabled = true;
+        const { data } = await q().api(`/knowledge/documents/${encodeURIComponent(docId)}/reindex?background=true`, {
           method: "POST",
-          timeoutMs: 600000,
         });
-        q().toast(`Проиндексировано фрагментов: ${res?.data?.chunks_indexed ?? "—"}`);
-        await refreshStats();
-        await loadDocuments();
-        await loadChunks();
+        const label = reindexBtn.closest("li")?.querySelector("strong")?.textContent || "Переиндексация документа";
+        await pollKnowledgeJob(data.job_id, label);
       } catch (err) {
         q().toast(err.message, true);
+      } finally {
+        reindexBtn.disabled = false;
       }
       return;
     }
@@ -542,9 +620,9 @@ function setupKnowledge() {
 
   document.querySelectorAll(".nav-link[data-panel='knowledge']").forEach((btn) => {
     btn.addEventListener("click", () => {
-      const dsId = q().state?.selectedDatasetId;
-      if (dsId && $("#knowledgeDatasetId")) $("#knowledgeDatasetId").value = dsId;
       loadKnowledgePanel();
+      restoreIndexTasks();
+      updateModelField();
     });
   });
 
@@ -553,24 +631,15 @@ function setupKnowledge() {
     const filter = $("#knowledgeDocFilter");
     if (docId && filter) {
       filter.value = docId;
-      loadChunks();
+      loadChunks(0);
     }
   });
 
   document.addEventListener("quart:index-dataset-knowledge", async (ev) => {
     const datasetId = ev.detail?.datasetId;
     if (!datasetId) return;
-    if ($("#knowledgeDatasetId")) $("#knowledgeDatasetId").value = String(datasetId);
     try {
-      const res = await q().api(`/knowledge/documents/ingest-dataset/${datasetId}`, {
-        method: "POST",
-        json: {},
-        timeoutMs: 600000,
-      });
-      q().toast(`Датасет #${datasetId}: фрагментов ${res?.data?.chunks_indexed ?? "—"}`);
-      await refreshStats();
-      await loadDocuments();
-      await loadChunks();
+      await submitDatasetIndex(datasetId);
     } catch (err) {
       q().toast(err.message, true);
     }

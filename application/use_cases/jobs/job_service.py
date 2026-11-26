@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import time
 from datetime import datetime, timezone
 from typing import Any, Awaitable, Callable, Dict, Optional
 
@@ -30,7 +31,10 @@ class JobService:
     async def submit(self, job_type: str, payload: Dict[str, Any], scheduled_job_id: Optional[int] = None) -> Dict[str, Any]:
         if job_type not in self._handlers:
             raise ValueError(f"Unknown job type: {job_type}")
-        run = await asyncio.to_thread(job_store.create_run, job_type, payload, scheduled_job_id)
+        stored_payload = payload
+        if job_type == "knowledge_ingest":
+            stored_payload = {key: value for key, value in payload.items() if key not in {"content", "content_b64"}}
+        run = await asyncio.to_thread(job_store.create_run, job_type, stored_payload, scheduled_job_id)
         asyncio.create_task(self._execute(run["id"], job_type, payload))
         # The optional PostgreSQL mirror must not delay delivery of the job ID.
         asyncio.create_task(self._mirror_run_to_pg(run))
@@ -97,6 +101,13 @@ class JobService:
         return schedule
 
     async def _execute(self, run_id: str, job_type: str, payload: Dict[str, Any]) -> None:
+        if job_type in {"knowledge_ingest", "knowledge_reindex", "knowledge_ingest_dataset"}:
+            async with _knowledge_job_lock:
+                await self._execute_run(run_id, job_type, payload)
+        else:
+            await self._execute_run(run_id, job_type, payload)
+
+    async def _execute_run(self, run_id: str, job_type: str, payload: Dict[str, Any]) -> None:
         run = await asyncio.to_thread(job_store.get_run, run_id) or {}
         scheduled_job_id = run.get("scheduled_job_id")
         schedule = (
@@ -104,8 +115,11 @@ class JobService:
             if scheduled_job_id is not None
             else None
         )
-        now = datetime.now(timezone.utc).isoformat()
-        await asyncio.to_thread(job_store.update_run, run_id, status="running")
+        started = time.monotonic()
+        await asyncio.to_thread(
+            job_store.update_run, run_id, status="running",
+            started_at=datetime.now(timezone.utc).isoformat(),
+        )
         progress_token = progress_sink.set(lambda info: job_store.update_run(run_id, progress=info))
         try:
             result = await self._handlers[job_type](payload)
@@ -115,10 +129,7 @@ class JobService:
                 status="completed",
                 result=result,
                 finished_at=finished,
-            )
-            logger.info("Job %s completed: %s", run_id, job_type)
-            await self._notify_webhook(
-                schedule, run_id, job_type, "completed", payload, result=result, error=None
+                duration_seconds=round(time.monotonic() - started, 2),
             )
         except Exception as exc:
             finished = datetime.now(timezone.utc).isoformat()
@@ -127,10 +138,16 @@ class JobService:
                 status="failed",
                 error=str(exc),
                 finished_at=finished,
+                duration_seconds=round(time.monotonic() - started, 2),
             )
             logger.exception("Job %s failed: %s", run_id, exc)
             await self._notify_webhook(
                 schedule, run_id, job_type, "failed", payload, result=None, error=str(exc)
+            )
+        else:
+            logger.info("Job %s completed: %s", run_id, job_type)
+            await self._notify_webhook(
+                schedule, run_id, job_type, "completed", payload, result=result, error=None
             )
         finally:
             progress_sink.reset(progress_token)
@@ -236,35 +253,42 @@ async def _handle_knowledge_ingest(payload: Dict[str, Any]) -> Dict[str, Any]:
 
     from application.use_cases.knowledge.knowledge_service import KnowledgeService
 
-    async with _knowledge_job_lock:
-        content = payload.get("content")
-        if not content and payload.get("content_b64"):
-            content = base64.b64decode(payload["content_b64"])
-        if isinstance(content, str):
-            content = content.encode("utf-8")
-        if not content:
-            raise ValueError("content is required for knowledge_ingest")
-        result = await KnowledgeService().ingest_upload(
-            filename=payload.get("filename") or "document.txt",
-            content=content,
-            title=payload.get("title"),
-            description=payload.get("description"),
-            collection=payload.get("collection", "quart_knowledge"),
-        )
-        return result
+    content = payload.get("content")
+    if not content and payload.get("content_b64"):
+        content = base64.b64decode(payload["content_b64"])
+    if isinstance(content, str):
+        content = content.encode("utf-8")
+    if not content:
+        raise ValueError("content is required for knowledge_ingest")
+    return await KnowledgeService().ingest_upload(
+        filename=payload.get("filename") or "document.txt",
+        content=content,
+        title=payload.get("title"),
+        description=payload.get("description"),
+        collection=payload.get("collection", "quart_knowledge"),
+        document_date=payload.get("document_date"),
+    )
 
 
 async def _handle_knowledge_reindex(payload: Dict[str, Any]) -> Dict[str, Any]:
     from application.use_cases.knowledge.knowledge_service import KnowledgeService
 
-    async with _knowledge_job_lock:
-        document_id = payload.get("document_id")
-        if not document_id:
-            raise ValueError("document_id is required")
-        return await KnowledgeService().reindex_document(
-            document_id,
-            collection=payload.get("collection"),
-        )
+    document_id = payload.get("document_id")
+    if not document_id:
+        raise ValueError("document_id is required")
+    return await KnowledgeService().reindex_document(
+        document_id,
+        collection=payload.get("collection"),
+    )
+
+
+async def _handle_knowledge_ingest_dataset(payload: Dict[str, Any]) -> Dict[str, Any]:
+    from application.use_cases.knowledge.knowledge_service import KnowledgeService
+
+    return await KnowledgeService().ingest_dataset(
+        int(payload["dataset_id"]), title=payload.get("title"),
+        collection=payload.get("collection", "quart_knowledge"),
+    )
 
 
 async def _handle_ai_analyze(payload: Dict[str, Any]) -> Dict[str, Any]:
@@ -289,6 +313,7 @@ def register_default_handlers() -> None:
     JobService.register("report_generate", _handle_report_generate)
     JobService.register("knowledge_ingest", _handle_knowledge_ingest)
     JobService.register("knowledge_reindex", _handle_knowledge_reindex)
+    JobService.register("knowledge_ingest_dataset", _handle_knowledge_ingest_dataset)
     JobService.register("ai_analyze", _handle_ai_analyze)
     JobService.register("unified_ask", _handle_unified_ask)
 

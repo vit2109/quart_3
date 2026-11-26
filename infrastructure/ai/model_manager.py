@@ -7,7 +7,7 @@ from pathlib import Path
 from typing import Dict, Optional, Tuple
 
 from core.config import settings
-from core.exceptions import AIError
+from core.exceptions import AIError, ValidationError
 from infrastructure.ai.device_utils import (
     cuda_available,
     resolve_llm_device,
@@ -46,7 +46,7 @@ def list_local_models() -> list[dict]:
     items: list[dict] = []
 
     default_path = resolve_gguf_path(cfg)
-    if default_path.exists() and default_path.stat().st_size > 1_000:
+    if default_path.is_file() and default_path.suffix.lower() == ".gguf" and default_path.stat().st_size > 1_000:
         key = str(default_path.resolve())
         seen.add(key)
         items.append(
@@ -92,12 +92,43 @@ def list_local_models() -> list[dict]:
     return items
 
 
+def list_selectable_models() -> list[dict]:
+    """Локальные GGUF и полностью скачанные каталоги Transformers."""
+    items = list_local_models()
+    cfg = resolve_model_profile("main")
+    root = models_dir(cfg) / "hf"
+    configured = Path(cfg.transformers_model_id)
+    candidates = [configured, *sorted(root.glob("*"))]
+    seen = set()
+    for candidate in candidates:
+        path = candidate.resolve()
+        if path in seen or not _complete_transformers_model(path):
+            continue
+        seen.add(path)
+        items.append({
+            "id": str(path), "path": str(path), "name": path.name,
+            "label": path.name.replace("__", "/"), "type": "transformers",
+            "is_default": False, "source": "local",
+        })
+    return items
+
+
+def validate_model_selection(path: str) -> str:
+    candidate = str(Path(path).resolve())
+    if any(model["path"] == candidate for model in list_selectable_models()):
+        return candidate
+    raise ValidationError("Выбранная модель отсутствует в списке локальных моделей.")
+
+
 def ensure_gguf_model(profile: Optional[ModelProfileConfig] = None) -> Path:
     """Скачивает GGUF с Hugging Face, если файла нет локально."""
     cfg = profile or resolve_model_profile("main")
     target = resolve_gguf_path(cfg)
     if target.exists() and target.stat().st_size > 1_000_000:
         return target
+
+    if cfg.selected_format == "gguf":
+        raise AIError("Выбранный GGUF-файл отсутствует или загружен не полностью.")
 
     if not settings.LLM_ALLOW_DOWNLOAD:
         raise AIError("GGUF-модель отсутствует локально. Подготовьте модель до запуска сервера.")
@@ -145,7 +176,7 @@ def ensure_transformers_model(profile: Optional[ModelProfileConfig] = None) -> s
     for candidate in (Path(model_id), local_dir):
         if _complete_transformers_model(candidate):
             return str(candidate.resolve())
-    if not settings.LLM_ALLOW_DOWNLOAD:
+    if cfg.selected_format or not settings.LLM_ALLOW_DOWNLOAD:
         raise AIError(
             f"Модель {model_id} не подготовлена локально. "
             "Для Qwen2.5-1.5B-Instruct выполните .venv/Scripts/python.exe scripts/prepare_llm_model.py "
@@ -191,6 +222,7 @@ _tf_lock = threading.Lock()
 _tf_models: Dict[str, object] = {}
 _tf_tokenizers: Dict[str, object] = {}
 _tf_model_ids: Dict[str, str] = {}
+_MODEL_CACHE_LIMIT = 2
 
 
 def _profile_key(profile: Optional[ModelProfileConfig] = None) -> ModelProfileConfig:
@@ -214,7 +246,11 @@ def get_llama_cpp_model(profile: Optional[ModelProfileConfig] = None):
     path = str(gguf.resolve())
     with _llama_lock:
         if cache_key in _llama_instances and _llama_paths.get(cache_key) == path:
+            _llama_instances[cache_key] = _llama_instances.pop(cache_key)
             return _llama_instances[cache_key]
+        if len(_llama_instances) >= _MODEL_CACHE_LIMIT and cache_key not in _llama_instances:
+            oldest = next(iter(_llama_instances))
+            del _llama_instances[oldest], _llama_paths[oldest]
         n_ctx = settings.LLAMA_CONTEXT_SIZE
         n_threads = settings.LLAMA_N_THREADS or 4
         llama_kwargs: dict = {
@@ -329,6 +365,20 @@ def _load_transformers_from_hf(
     return tokenizer, model, model_ref
 
 
+def _transformers_cache_key(profile: ModelProfileConfig) -> str:
+    if profile.selected_format == "gguf":
+        return "selected:" + profile.cache_key
+    return profile.cache_key
+
+
+def transformers_model_name(profile: ModelProfileConfig) -> str:
+    with _tf_lock:
+        ref = _tf_model_ids.get(_transformers_cache_key(profile), profile.transformers_model_id)
+    if Path(ref).is_absolute():
+        return Path(ref).name.replace("__", "/")
+    return ref
+
+
 def get_transformers_pipeline(profile: Optional[ModelProfileConfig] = None):
     """Ленивая загрузка модели через transformers (in-process)."""
     cfg = _profile_key(profile)
@@ -340,8 +390,10 @@ def get_transformers_pipeline(profile: Optional[ModelProfileConfig] = None):
             "Нужны пакеты transformers и torch. Выполните: uv add transformers torch"
         ) from e
 
-    prefer_gguf = resolve_gguf_path(cfg).exists() or bool(cfg.llama_model_path)
-    cache_key = cfg.cache_key
+    prefer_gguf = cfg.selected_format != "transformers" and (
+        resolve_gguf_path(cfg).exists() or bool(cfg.llama_model_path)
+    )
+    cache_key = _transformers_cache_key(cfg)
 
     with _tf_lock:
         if (
@@ -349,19 +401,25 @@ def get_transformers_pipeline(profile: Optional[ModelProfileConfig] = None):
             and cache_key in _tf_tokenizers
             and _tf_model_ids.get(cache_key)
         ):
+            _tf_models[cache_key] = _tf_models.pop(cache_key)
             return _tf_tokenizers[cache_key], _tf_models[cache_key], torch
+        if len(_tf_models) >= _MODEL_CACHE_LIMIT:
+            oldest = next(iter(_tf_models))
+            del _tf_models[oldest], _tf_tokenizers[oldest], _tf_model_ids[oldest]
 
         errors: list[str] = []
         if prefer_gguf:
             try:
-                tokenizer, model, _ = _load_transformers_from_gguf(
+                tokenizer, model, model_ref = _load_transformers_from_gguf(
                     torch, AutoTokenizer, AutoModelForCausalLM, cfg
                 )
                 _tf_tokenizers[cache_key] = tokenizer
                 _tf_models[cache_key] = model
-                _tf_model_ids[cache_key] = cache_key
+                _tf_model_ids[cache_key] = model_ref
                 return tokenizer, model, torch
             except Exception as e:
+                if cfg.selected_format == "gguf":
+                    raise AIError(f"Не удалось загрузить выбранную GGUF-модель: {e}") from e
                 logger.warning("GGUF via transformers failed [%s]: %s", cfg.name, e)
                 errors.append(f"gguf: {e}")
 

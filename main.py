@@ -25,6 +25,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
 from fastapi.responses import FileResponse
 from contextlib import asynccontextmanager
+import asyncio
 import logging
 
 from core.config import settings
@@ -49,7 +50,14 @@ async def lifespan(app: FastAPI):
     # PostgreSQL: схема + синхронизация manifest
     await init_database()
 
-    from infrastructure.storage import user_store
+    from infrastructure.storage import job_store, user_store
+    from infrastructure.knowledge import document_store
+
+    await asyncio.to_thread(job_store.fail_interrupted_runs)
+    try:
+        await asyncio.to_thread(document_store.fail_interrupted_indexes)
+    except RuntimeError as exc:
+        logger.error("Knowledge manifest recovery skipped: %s", exc)
 
     user_store.ensure_default_users()
 

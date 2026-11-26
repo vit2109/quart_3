@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
@@ -39,10 +40,12 @@ def _read_json(path: Path) -> List[Dict[str, Any]]:
 
 
 def _write_json(path: Path, items: List[Dict[str, Any]]) -> None:
-    path.write_text(
+    temporary_path = path.with_suffix(".json.tmp")
+    temporary_path.write_text(
         json.dumps(items, ensure_ascii=False, indent=2, default=str),
         encoding="utf-8",
     )
+    os.replace(temporary_path, path)
 
 
 def create_run(job_type: str, payload: Dict[str, Any], scheduled_job_id: Optional[int] = None) -> Dict[str, Any]:
@@ -57,7 +60,9 @@ def create_run(job_type: str, payload: Dict[str, Any], scheduled_job_id: Optiona
         "result": None,
         "error": None,
         "created_at": now,
+        "started_at": None,
         "finished_at": None,
+        "duration_seconds": None,
     }
     with _lock:
         items = _read_json(_runs_path())
@@ -88,6 +93,23 @@ def get_run(run_id: str) -> Optional[Dict[str, Any]]:
 def list_runs(limit: int = 50) -> List[Dict[str, Any]]:
     with _lock:
         return _read_json(_runs_path())[:limit]
+
+
+def fail_interrupted_runs() -> None:
+    """Фоновые задачи выполняются в памяти текущего сервера."""
+    with _lock:
+        path = _runs_path()
+        items = _read_json(path)
+        active = [item for item in items if item.get("status") in {"pending", "running"}]
+        if not active:
+            return
+        now = datetime.now(timezone.utc).isoformat()
+        for item in active:
+            item.update(
+                status="failed", finished_at=now,
+                error="Работа была прервана перезапуском сервера. Запустите задачу повторно.",
+            )
+        _write_json(path, items)
 
 
 def create_schedule(

@@ -78,6 +78,9 @@ export function renderAnalysisResult(el, payload) {
 
   const blocks = [];
   blocks.push(renderLlmProcess(data));
+  if (Number.isFinite(data.duration_seconds)) {
+    blocks.push(`<p class="result-meta">Время выполнения · ${Math.round(data.duration_seconds)} с</p>`);
+  }
 
   if (["failed", "unsupported"].includes(data.calculation_status)) {
     blocks.push(`<p class="result-error" role="alert">Расчёт не выполнен: ${escapeHtml(data.calculation_error || data.calculation_status)}</p>`);
@@ -690,7 +693,8 @@ export async function pollAiJob(jobId, outEl, { signal, isCurrent = () => true }
     const resp = await api(`/jobs/runs/${encodeURIComponent(jobId)}`, { timeoutMs: 60000, signal });
     if (!isCurrent()) throw new DOMException("Ожидание отменено", "AbortError");
     const run = resp?.data || {};
-    const elapsed = Math.floor((Date.now() - start) / 1000);
+    const reference = Date.parse(run.started_at || run.created_at);
+    const elapsed = Math.max(0, Math.floor((Date.now() - (Number.isFinite(reference) ? reference : start)) / 1000));
     if (run.status === "queued" || run.status === "pending") {
       setResultMessage(
         outEl,
@@ -702,7 +706,7 @@ export async function pollAiJob(jobId, outEl, { signal, isCurrent = () => true }
         `${run.progress?.message || "AI-анализ выполняется"}… ${elapsed} с.`
       );
     } else if (run.status === "completed") {
-      return run.result || {};
+      return { ...(run.result || {}), duration_seconds: run.duration_seconds };
     } else if (run.status === "failed") {
       throw new Error(run.error || "AI-анализ завершился с ошибкой");
     }

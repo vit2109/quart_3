@@ -2,6 +2,7 @@
 
 import asyncio
 import logging
+from datetime import date
 from typing import Any, Dict, Optional
 
 from fastapi import APIRouter, File, Form, HTTPException, Query, UploadFile
@@ -28,6 +29,7 @@ class SearchRequest(BaseModel):
         description="После поиска обработать найденные фрагменты через LLM",
     )
     background: bool = False
+    model_path: Optional[str] = None
 
 
 class AskRequest(BaseModel):
@@ -36,6 +38,7 @@ class AskRequest(BaseModel):
     top_k: int = Field(default=6, ge=1, le=20)
     document_id: Optional[str] = None
     collection: str = "quart_knowledge"
+    model_path: Optional[str] = None
 
 
 class ChunkUpdateRequest(BaseModel):
@@ -46,10 +49,18 @@ class ChunkUpdateRequest(BaseModel):
 class DatasetIngestRequest(BaseModel):
     title: Optional[str] = None
     collection: str = "quart_knowledge"
+    background: bool = False
 
 
 def _svc() -> KnowledgeService:
     return KnowledgeService()
+
+
+@router.get("/models")
+async def knowledge_models(_user: ViewerDep):
+    from infrastructure.ai.model_manager import list_selectable_models
+
+    return {"status": "success", "data": await asyncio.to_thread(list_selectable_models)}
 
 
 @router.get("/stats")
@@ -79,12 +90,10 @@ async def warmup_models(_user: AnalystDep):
 @router.post("/repair-chroma")
 async def repair_chroma(_user: AdminDep, collection: str = Query("quart_knowledge")):
     """Пересоздать повреждённую ChromaDB и восстановить векторы из manifest."""
-    from infrastructure.ai.rag import chroma_client
-
     try:
-        data = await asyncio.to_thread(
-            chroma_client.rebuild_collection_from_manifest, collection
-        )
+        data = await asyncio.to_thread(_svc().repair_chroma, collection)
+    except AppException:
+        raise
     except Exception as exc:
         raise HTTPException(status_code=500, detail=str(exc)) from exc
     return {"status": "success", "data": data}
@@ -96,7 +105,7 @@ async def refresh_chroma_cache(_user: AdminDep, collection: str = Query("quart_k
     from infrastructure.ai.rag import chroma_client
 
     await asyncio.to_thread(chroma_client.invalidate_client_cache)
-    data = chroma_client.check_collection_health(collection)
+    data = await asyncio.to_thread(chroma_client.check_collection_health, collection)
     return {"status": "success", "data": data}
 
 
@@ -105,16 +114,14 @@ async def chroma_health(_user: ViewerDep, collection: str = Query("quart_knowled
     """Проверка целостности векторной коллекции."""
     from infrastructure.ai.rag import chroma_client
 
-    data = chroma_client.check_collection_health(collection)
+    data = await asyncio.to_thread(chroma_client.check_collection_health, collection)
     return {"status": "success", "data": data}
 
 
 @router.post("/repair-manifest")
 async def repair_chunks_manifest(_user: AdminDep, collection: str = Query("quart_knowledge")):
     """Восстановить chunks_manifest.json из ChromaDB."""
-    from infrastructure.knowledge import chunk_store
-
-    data = chunk_store.repair_manifest(collection)
+    data = await asyncio.to_thread(_svc().repair_chunks_manifest, collection)
     return {"status": "success", "data": data}
 
 
@@ -140,13 +147,12 @@ async def upload_document(
     file: UploadFile = File(...),
     title: Optional[str] = Form(None),
     description: Optional[str] = Form(None),
+    document_date: Optional[date] = Form(None),
     collection: str = Form("quart_knowledge"),
     background: bool = Query(False, description="Индексировать в фоне (для больших файлов)"),
 ):
     """Загрузить txt/docx/pdf/таблицу, распарсить и проиндексировать."""
-    import base64
-
-    content = await file.read()
+    content = await file.read(settings.MAX_UPLOAD_SIZE + 1)
     if not content:
         raise HTTPException(status_code=400, detail="Empty file")
     if len(content) > settings.MAX_UPLOAD_SIZE:
@@ -170,9 +176,10 @@ async def upload_document(
             "knowledge_ingest",
             {
                 "filename": file.filename or "document.txt",
-                "content_b64": base64.b64encode(content).decode("ascii"),
+                "content": content,
                 "title": title,
                 "description": description,
+                "document_date": document_date.isoformat() if document_date else None,
                 "collection": collection,
             },
         )
@@ -188,6 +195,7 @@ async def upload_document(
             content=content,
             title=title,
             description=description,
+            document_date=document_date.isoformat() if document_date else None,
             collection=collection,
         )
     except DuplicateError as exc:
@@ -209,6 +217,13 @@ async def upload_document(
 @router.post("/documents/ingest-dataset/{dataset_id}")
 async def ingest_dataset(dataset_id: int, body: DatasetIngestRequest, _user: AnalystDep):
     """Добавить в базу знаний табличный набор из вкладки «Данные»."""
+    if body.background:
+        from application.use_cases.jobs.job_service import JobService
+
+        run = await JobService().submit("knowledge_ingest_dataset", {
+            "dataset_id": dataset_id, "title": body.title, "collection": body.collection,
+        })
+        return {"status": "success", "data": {"job_id": run["id"], "status": run["status"]}}
     try:
         data = await _svc().ingest_dataset(
             dataset_id,
@@ -244,8 +259,13 @@ async def delete_document(document_id: str, _user: AnalystDep):
 
 
 @router.post("/documents/{document_id}/reindex")
-async def reindex_document(document_id: str, _user: AnalystDep):
+async def reindex_document(document_id: str, _user: AnalystDep, background: bool = False):
     """Повторно проиндексировать сохранённый документ (если индексация прервалась)."""
+    if background:
+        from application.use_cases.jobs.job_service import JobService
+
+        run = await JobService().submit("knowledge_reindex", {"document_id": document_id})
+        return {"status": "success", "data": {"job_id": run["id"], "status": run["status"]}}
     try:
         data = await _svc().reindex_document(document_id)
     except AppException:
@@ -329,6 +349,7 @@ async def search_knowledge(body: SearchRequest, _user: ViewerDep):
                 top_k=body.top_k,
                 document_id=body.document_id,
                 collection=body.collection,
+                model_path=body.model_path,
             )
         else:
             data = await _svc().search(
@@ -365,6 +386,7 @@ async def ask_knowledge(body: AskRequest, _user: ViewerDep):
             top_k=body.top_k,
             document_id=body.document_id,
             collection=body.collection,
+            model_path=body.model_path,
         )
     except AppException:
         raise

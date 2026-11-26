@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
@@ -34,16 +35,19 @@ def _read_manifest() -> List[Dict[str, Any]]:
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
         return data if isinstance(data, list) else []
-    except (json.JSONDecodeError, OSError):
-        return []
+    except (json.JSONDecodeError, UnicodeDecodeError, OSError) as exc:
+        raise RuntimeError(f"Не удалось прочитать список документов: {path.name}") from exc
 
 
 def _write_manifest(items: List[Dict[str, Any]]) -> None:
     Path(settings.KNOWLEDGE_DIR).mkdir(parents=True, exist_ok=True)
-    _manifest_path().write_text(
+    path = _manifest_path()
+    temp = path.with_suffix(".json.tmp")
+    temp.write_text(
         json.dumps(items, ensure_ascii=False, indent=2),
         encoding="utf-8",
     )
+    os.replace(temp, path)
 
 
 def _content_hash(content: bytes) -> str:
@@ -53,6 +57,20 @@ def _content_hash(content: bytes) -> str:
 def list_documents() -> List[Dict[str, Any]]:
     with _lock:
         return list(_read_manifest())
+
+
+def fail_interrupted_indexes() -> None:
+    with _lock:
+        items = _read_manifest()
+        active = [item for item in items if item.get("index_status") == "running"]
+        if not active:
+            return
+        for item in active:
+            item.update(
+                index_status="failed",
+                index_error="Сервер перезапустился во время индексации. Повторите индексацию.",
+            )
+        _write_manifest(items)
 
 
 def list_by_dataset_id(dataset_id: int) -> List[Dict[str, Any]]:
@@ -88,7 +106,7 @@ def get_document_path(document_id: str) -> Optional[Path]:
     if not item:
         return None
     path = _root() / item.get("stored_as", "")
-    return path if path.exists() else None
+    return path if path.is_file() else None
 
 
 def save_document(
@@ -100,6 +118,7 @@ def save_document(
     source_type: str = "text",
     collection: str = COLLECTION_DEFAULT,
     extra_meta: Optional[Dict[str, Any]] = None,
+    document_date: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Сохранить документ; при совпадении хеша — DuplicateError."""
     digest = _content_hash(content)
@@ -108,7 +127,13 @@ def save_document(
         for idx, existing in enumerate(items):
             if existing.get("content_hash") != digest:
                 continue
-            if existing.get("chunk_count", 0) > 0:
+            if existing.get("collection", COLLECTION_DEFAULT) != collection:
+                continue
+            dataset_id = (extra_meta or {}).get("dataset_id")
+            if (existing.get("extra") or {}).get("dataset_id") != dataset_id:
+                continue
+            existing_path = _root() / existing["stored_as"]
+            if existing.get("chunk_count", 0) > 0 and existing_path.is_file():
                 raise DuplicateError(
                     "Документ с таким содержимым уже проиндексирован",
                     details={
@@ -124,13 +149,20 @@ def save_document(
                 record["description"] = description or ""
             if extra_meta:
                 record["extra"] = {**(record.get("extra") or {}), **extra_meta}
+            if document_date:
+                record["document_date"] = document_date
+            if not existing_path.is_file():
+                existing_path.write_bytes(content)
             record["updated_at"] = datetime.now(timezone.utc).isoformat()
             items[idx] = record
             _write_manifest(items)
             return record
 
         next_id = f"doc_{uuid.uuid4().hex[:10]}"
+        original_filename = Path(original_filename.replace("\\", "/")).name
         safe_name = original_filename.replace(" ", "_")
+        if source_type == "dataset":
+            safe_name = str(Path(safe_name).with_suffix(".txt"))
         stored = f"{next_id}_{safe_name}"
         (_root() / stored).write_bytes(content)
         now = datetime.now(timezone.utc).isoformat()
@@ -147,6 +179,7 @@ def save_document(
             "chunk_count": 0,
             "created_at": now,
             "updated_at": now,
+            "document_date": document_date,
             "extra": extra_meta or {},
         }
         items.append(record)
@@ -161,10 +194,12 @@ def update_document(document_id: str, **fields: Any) -> Dict[str, Any]:
         if idx is None:
             raise NotFoundError(f"Document {document_id} not found")
         record = dict(items[idx])
-        for key in ("title", "description", "chunk_count", "extra"):
-            if key in fields and fields[key] is not None:
+        for key in ("title", "description", "chunk_count", "extra", "index_status",
+                    "index_error", "indexed_at", "index_duration_seconds"):
+            if key in fields:
                 record[key] = fields[key]
-        record["updated_at"] = datetime.now(timezone.utc).isoformat()
+        if {"title", "description"} & fields.keys():
+            record["updated_at"] = datetime.now(timezone.utc).isoformat()
         items[idx] = record
         _write_manifest(items)
         return record

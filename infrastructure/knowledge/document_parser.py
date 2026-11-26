@@ -2,12 +2,9 @@
 
 from __future__ import annotations
 
-import json
 import re
 from pathlib import Path
 from typing import Any, Dict, List, Tuple
-
-import polars as pl
 
 from infrastructure.storage.schema_reader import read_dataframe
 from core.config import settings
@@ -23,8 +20,9 @@ CHUNK_SIZE = 900
 CHUNK_OVERLAP = 120
 
 HEADING_MD_RE = re.compile(r"^(#{1,6})\s+(.+)$")
-PAGE_MARKER_RE = re.compile(r"^\[Страница\s+(\d+)\]", re.IGNORECASE)
+PAGE_MARKER_RE = re.compile(r"^\[Страница\s+(\d+)\]$", re.IGNORECASE)
 ROW_MARKER_RE = re.compile(r"^Строка\s+(\d+):", re.IGNORECASE)
+DOCX_HEADING_RE = re.compile(r"^(?:Heading|Заголовок)\s*([1-6])$", re.IGNORECASE)
 NUMBER_RE = re.compile(r"\b\d+(?:[.,]\d+)?\b")
 
 
@@ -58,7 +56,8 @@ def parse_file(path: Path) -> Tuple[str, Dict[str, Any]]:
         size = path.stat().st_size
         meta["size_bytes"] = size
         if size > max_bytes:
-            raw = path.read_bytes()[:max_bytes]
+            with path.open("rb") as stream:
+                raw = stream.read(max_bytes)
             text = raw.decode("utf-8", errors="replace")
             meta["truncated"] = True
             meta["truncated_to_bytes"] = max_bytes
@@ -89,8 +88,13 @@ def _parse_docx(path: Path, meta: Dict[str, Any]) -> Tuple[str, Dict[str, Any]]:
     # Keep body order and empty cell positions for evidence and later extraction.
     for element in doc.element.body.iterchildren():
         if element.tag.endswith("}p"):
-            text = Paragraph(element, doc).text.strip()
+            paragraph = Paragraph(element, doc)
+            text = paragraph.text.strip()
             if text:
+                style = paragraph.style
+                heading = DOCX_HEADING_RE.fullmatch(style.style_id or "") if style else None
+                if heading:
+                    text = "#" * int(heading.group(1)) + " " + text
                 parts.append(text)
         elif element.tag.endswith("}tbl"):
             table = Table(element, doc)
@@ -157,51 +161,6 @@ def parse_dataset_rows(dataset_path: Path, *, max_rows: int = 5000) -> Tuple[str
     return "\n".join(lines), meta
 
 
-def _extract_chunk_context(paragraph: str, state: Dict[str, Any]) -> Dict[str, Any]:
-    """Обновить контекст раздела/страницы и вернуть метаданные для чанка."""
-    first_line = paragraph.split("\n", 1)[0].strip()
-
-    page_match = PAGE_MARKER_RE.match(first_line)
-    if page_match:
-        state["page_number"] = int(page_match.group(1))
-
-    row_match = ROW_MARKER_RE.match(first_line)
-    if row_match:
-        state["row_number"] = int(row_match.group(1))
-
-    heading_match = HEADING_MD_RE.match(first_line)
-    if heading_match:
-        state["section_title"] = heading_match.group(2).strip()
-        state["section_level"] = len(heading_match.group(1))
-    elif (
-        first_line
-        and len(first_line) < 120
-        and first_line == first_line.upper()
-        and re.search(r"[A-ZА-ЯЁ]", first_line)
-    ):
-        state["section_title"] = first_line
-
-    meta: Dict[str, Any] = {}
-    if state.get("section_title"):
-        meta["section_title"] = state["section_title"]
-    if state.get("section_level") is not None:
-        meta["section_level"] = state["section_level"]
-    if state.get("page_number") is not None:
-        meta["page_number"] = state["page_number"]
-    if state.get("row_number") is not None:
-        meta["row_number"] = state["row_number"]
-
-    numbers = NUMBER_RE.findall(paragraph)
-    if numbers:
-        meta["numbers"] = numbers[:25]
-
-    keywords = _extract_keywords(paragraph)
-    if keywords:
-        meta["keywords"] = keywords[:20]
-
-    return meta
-
-
 def _extract_keywords(text: str) -> List[str]:
     """Ключевые слова для keyword-поиска (слова длиной > 3 символов)."""
     tokens = re.findall(r"[\w\d_]+", text, re.UNICODE)
@@ -222,48 +181,75 @@ def chunk_text(
     chunk_size: int = CHUNK_SIZE,
     overlap: int = CHUNK_OVERLAP,
     base_metadata: Dict[str, Any] | None = None,
+    source_type: str | None = None,
 ) -> List[Dict[str, Any]]:
-    """Разбить текст на перекрывающиеся фрагменты с метаданными."""
-    text = re.sub(r"\n{3,}", "\n\n", text.strip())
-    if not text:
-        return []
-
-    paragraphs = [p.strip() for p in re.split(r"\n\s*\n", text) if p.strip()]
-    if not paragraphs:
-        paragraphs = [text]
-
-    merged: List[str] = []
-    buf = ""
-    for para in paragraphs:
-        if len(para) > chunk_size:
-            if buf:
-                merged.append(buf.strip())
-                buf = ""
-            merged.extend(_split_long(para, chunk_size, overlap))
-            continue
-        candidate = f"{buf}\n\n{para}".strip() if buf else para
-        if len(candidate) <= chunk_size:
-            buf = candidate
-        else:
-            if buf:
-                merged.append(buf.strip())
-            buf = para
-    if buf:
-        merged.append(buf.strip())
-
+    """Разбиение с границами страниц и разделов и диапазонами строк."""
+    if not 0 <= overlap < chunk_size:
+        raise ValueError("Размер перекрытия должен быть меньше размера фрагмента")
+    tabular = source_type in {"tabular", "dataset"}
     chunks: List[Dict[str, Any]] = []
-    context_state: Dict[str, Any] = {}
-    for i, body in enumerate(merged):
-        meta = dict(base_metadata or {})
-        meta.update(_extract_chunk_context(body, context_state))
+    context: Dict[str, Any] = {}
+    rows: Dict[str, Any] = {}
+    buffer = ""
+
+    def emit(body):
+        meta = {**(base_metadata or {}), **context, **rows}
         meta.update(
             {
-                "chunk_index": i,
+                "chunk_index": len(chunks),
                 "char_count": len(body),
                 "word_count": len(body.split()),
+                "numbers": NUMBER_RE.findall(body)[:25],
+                "keywords": _extract_keywords(body)[:20],
             }
         )
         chunks.append({"text": body, "metadata": meta})
+
+    def flush():
+        nonlocal buffer
+        if buffer:
+            emit(buffer)
+        buffer = ""
+        rows.clear()
+
+    blocks = text.splitlines() if tabular else re.split(r"(?:\n\s*\n|\n(?=#{1,6}\s))", text)
+    for block in blocks:
+        block = block.strip()
+        if not block:
+            continue
+        first_line = block.split("\n", 1)[0]
+        page = PAGE_MARKER_RE.match(first_line) if source_type in {None, "pdf"} else None
+        heading = HEADING_MD_RE.match(first_line) if not tabular and source_type != "pdf" else None
+        uppercase_heading = (
+            not tabular and not page and not heading and len(first_line) < 120
+            and first_line.isupper() and re.search(r"[A-ZА-ЯЁ]", first_line)
+        )
+        if page or heading or uppercase_heading:
+            flush()
+            if page:
+                context.clear()
+                context["page_number"] = int(page.group(1))
+            elif heading:
+                context["section_title"] = heading.group(2).strip()
+                context["section_level"] = len(heading.group(1))
+            else:
+                context["section_title"] = first_line
+                context.pop("section_level", None)
+
+        row = ROW_MARKER_RE.match(first_line) if tabular else None
+        if buffer and len(buffer) + len(block) + 2 > chunk_size:
+            flush()
+        if row:
+            number = int(row.group(1))
+            rows.setdefault("row_number", number)
+            rows["row_end"] = number
+        if len(block) > chunk_size:
+            for part in _split_long(block, chunk_size, overlap):
+                emit(part)
+            rows.clear()
+        else:
+            buffer = f"{buffer}\n\n{block}" if buffer else block
+    flush()
     return chunks
 
 
@@ -272,6 +258,11 @@ def _split_long(text: str, size: int, overlap: int) -> List[str]:
     start = 0
     while start < len(text):
         end = min(len(text), start + size)
+        if end < len(text):
+            floor = start + max(size * 3 // 4, overlap + 1)
+            boundary = max(text.rfind(delimiter, floor, end) for delimiter in (" ", "\n", "\t"))
+            if boundary >= floor:
+                end = boundary + 1
         parts.append(text[start:end].strip())
         if end >= len(text):
             break
@@ -284,4 +275,4 @@ def _fmt(value: Any) -> str:
         return "—"
     if isinstance(value, float):
         return f"{value:.4g}"
-    return str(value)
+    return " ".join(str(value).splitlines())

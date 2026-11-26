@@ -934,7 +934,7 @@
       <section class="panel" id="panel-knowledge" aria-labelledby="knowledge-heading" hidden>
         <header class="panel-head">
           <h2 id="knowledge-heading">База знаний</h2>
-          <p>Текстовые и табличные документы → парсинг → векторная БД → гибридный поиск и офлайн AI.</p>
+          <p>Добавьте документы, чтобы искать по ним и получать ответы со ссылками на источники.</p>
         </header>
 
         <div class="knowledge-stats" id="knowledgeStats">
@@ -943,7 +943,7 @@
 
         <div class="knowledge-grid">
           <article class="control-surface knowledge-card">
-            <h3>1. Индексация</h3>
+            <h3>Добавить источник</h3>
             <form id="knowledgeUploadForm" class="stack-form">
               <div class="dropzone dropzone-sm" id="knowledgeDropzone" tabindex="0" role="button">
                 <input type="file" id="knowledgeFileInput" accept=".txt,.md,.docx,.pdf,.csv,.xlsx,.xls,.json" hidden />
@@ -952,23 +952,19 @@
               </div>
               <label><span>Название</span><input type="text" name="title" placeholder="Опционально" /></label>
               <label><span>Описание</span><input type="text" name="description" placeholder="Опционально" /></label>
-              <label class="checkbox-inline">
-                <input type="checkbox" name="background" id="knowledgeBackground" checked />
-                <span>Фоновая индексация (рекомендуется — защита от перегрузки RAM)</span>
-              </label>
-              <p class="field-hint">Индексация выполняется в отдельном процессе (~500 МБ RAM). Не закрывайте сервер до завершения задачи.</p>
+              <label><span>Дата документа</span><input type="date" name="document_date" /></label>
               <button type="submit" class="btn btn-primary">Загрузить и проиндексировать</button>
             </form>
             <hr class="divider" />
             <form id="knowledgeDatasetForm" class="field-row">
               <p class="active-dataset-bar field-full">Индексировать активный табличный набор: <strong class="active-dataset-label">—</strong></p>
-              <input type="hidden" name="dataset_id" id="knowledgeDatasetId" value="1" />
-              <button type="submit" class="btn btn-secondary">Индексировать в базу знаний</button>
+              <button type="submit" class="btn btn-secondary">Добавить активный набор</button>
             </form>
+            <section id="knowledgeTasks" aria-label="Задачи индексации" aria-live="polite"></section>
           </article>
 
           <article class="control-surface knowledge-card">
-            <h3>2. Поиск</h3>
+            <h3>Поиск по документам</h3>
             <form id="knowledgeSearchForm" class="stack-form">
               <label>
                 <span>Запрос</span>
@@ -982,13 +978,13 @@
                 <label>
                   <span>Режим</span>
                   <select name="mode" id="knowledgeSearchMode">
-                    <option value="hybrid">Гибридный (vector + keyword)</option>
-                    <option value="vector">Только семантика</option>
-                    <option value="keyword">Только текст</option>
+                    <option value="hybrid">Слова и смысл</option>
+                    <option value="vector">По смыслу</option>
+                    <option value="keyword">По словам</option>
                   </select>
                 </label>
                 <label>
-                  <span>Top K</span>
+                  <span>Число фрагментов</span>
                   <input type="number" name="top_k" min="1" max="20" value="6" />
                 </label>
               </div>
@@ -996,9 +992,16 @@
                 <input type="checkbox" name="with_llm" id="knowledgeSearchWithLlm" />
                 <span class="toggle-ui"></span>
                 <span class="toggle-copy">
-                  <strong>Обработать LLM</strong>
+                  <strong>Сформировать ответ по источникам</strong>
                   <small>Сначала поиск, затем ответ офлайн-модели по найденным фрагментам</small>
                 </span>
+              </label>
+              <label id="knowledgeModelField" hidden>
+                <span>Языковая модель</span>
+                <select id="knowledgeModelSelect" name="model_path">
+                  <option value="">По умолчанию (настройки сервера)</option>
+                </select>
+                <small class="field-hint" id="knowledgeModelHint"></small>
               </label>
               <div class="actions-row">
                 <button type="submit" class="btn btn-primary">Найти</button>
@@ -1012,7 +1015,7 @@
 
         <article class="control-surface knowledge-admin">
           <div class="list-head">
-            <h3>3. Управление векторной БД</h3>
+            <h3>Документы и фрагменты</h3>
             <div class="actions-row">
               <button type="button" class="btn btn-secondary btn-sm" id="repairChroma">Восстановить Chroma</button>
               <button type="button" class="btn btn-secondary btn-sm" id="refreshKnowledge">Обновить</button>
@@ -1037,8 +1040,12 @@
               <ul class="data-list" id="knowledgeDocList"></ul>
             </div>
             <div class="list-block">
-              <div class="list-head"><h4>Фрагменты (chunks)</h4><span class="meta" id="knowledgeChunkCount">0</span></div>
+              <div class="list-head"><h4>Фрагменты</h4><span class="meta" id="knowledgeChunkCount">0</span></div>
               <ul class="data-list" id="knowledgeChunkList"></ul>
+              <div class="actions-row" id="knowledgeChunkPages" hidden>
+                <button type="button" class="btn btn-secondary btn-sm" id="knowledgeChunkPrev">Назад</button>
+                <button type="button" class="btn btn-secondary btn-sm" id="knowledgeChunkNext">Далее</button>
+              </div>
             </div>
           </div>
         </article>

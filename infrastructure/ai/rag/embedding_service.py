@@ -48,9 +48,21 @@ def _load_model():
                 "после запуска scripts/prepare_embedding_model.py."
             )
         local_only = True
-    return SentenceTransformer(
-        str(model_source), device=device, local_files_only=local_only
-    )
+    elif Path(model_source).is_absolute() or str(model_source).startswith(("./", "../", ".\\", "..\\")):
+        if not Path(model_source).is_dir():
+            raise RuntimeError(
+                f"Каталог модели эмбеддингов отсутствует: {model_source}. "
+                "Подготовьте локальную модель или проверьте EMBEDDING_MODEL."
+            )
+        local_only = True
+    try:
+        return SentenceTransformer(str(model_source), device=device, local_files_only=local_only)
+    except (RuntimeError, OSError) as exc:
+        if device != "cuda" or "cuda" not in str(exc).casefold():
+            raise
+        logger.warning("Embedding model CUDA initialization failed, retrying on CPU: %s", exc)
+        torch.set_num_threads(threads)
+        return SentenceTransformer(str(model_source), device="cpu", local_files_only=local_only)
 
 
 def get_embedding_model():

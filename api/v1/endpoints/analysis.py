@@ -1,5 +1,7 @@
 """REST-эндпоинты аналитических операций над наборами данных."""
 
+import asyncio
+
 from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import BaseModel, ConfigDict, Field
 from typing import List, Optional, Dict, Any
@@ -528,10 +530,10 @@ async def unified_ask(
 async def ai_models_list(
     current_user: User = Depends(require_role(UserRole.ANALYST)),
 ):
-    """Список GGUF-моделей в каталоге models/."""
-    from infrastructure.ai.model_manager import list_local_models
+    """Список локальных GGUF и Transformers."""
+    from infrastructure.ai.model_manager import list_selectable_models
 
-    models = list_local_models()
+    models = await asyncio.to_thread(list_selectable_models)
     return {"status": "success", "data": models}
 
 

@@ -59,8 +59,8 @@ def _tokens(text: str) -> List[str]:
 
 def _searchable_text(item: Dict[str, Any]) -> str:
     meta = item.get("metadata") or {}
-    fields = [item.get("document_title"), meta.get("document_title"), meta.get("filename"),
-              meta.get("section_title"), item.get("text")]
+    fields = [item.get("document_title") or meta.get("document_title"), meta.get("filename"),
+              meta.get("section_title"), meta.get("document_date"), item.get("text")]
     for key in ("keywords", "numbers"):
         value = meta.get(key)
         if isinstance(value, list):
@@ -79,26 +79,30 @@ def lexical_search(query: str, items: Sequence[Dict[str, Any]], *, limit: int) -
     for tokens in documents:
         document_frequency.update(set(tokens))
     query_phrase = " ".join(query_tokens)
+    query_terms = set(query_tokens)
+    inverse_frequency = {
+        token: math.log(1 + (len(items) - document_frequency[token] + 0.5) /
+                        (document_frequency[token] + 0.5))
+        for token in query_terms
+    }
     ranked: List[Dict[str, Any]] = []
     for item, tokens in zip(items, documents):
         frequencies = Counter(tokens)
         score = 0.0
-        for token in set(query_tokens):
+        for token in query_terms:
             frequency = frequencies[token]
             if not frequency:
                 continue
-            frequency_docs = document_frequency[token]
-            inverse_frequency = math.log(1 + (len(items) - frequency_docs + 0.5) / (frequency_docs + 0.5))
             length_norm = frequency + 1.5 * (0.25 + 0.75 * len(tokens) / max(avg_length, 1))
-            score += inverse_frequency * (frequency * 2.5) / length_norm
-        searchable = _searchable_text(item).casefold()
+            score += inverse_frequency[token] * (frequency * 2.5) / length_norm
+        searchable = " " + " ".join(tokens) + " "
         meta = item.get("metadata") or {}
-        title = " ".join(str(value) for value in
-                         (item.get("document_title"), meta.get("document_title"), meta.get("section_title"))
-                         if value).casefold()
-        if query_phrase and query_phrase in searchable:
+        title = " " + " ".join(_tokens(" ".join(str(value) for value in
+                         (item.get("document_title") or meta.get("document_title"), meta.get("section_title"))
+                         if value))) + " "
+        if f" {query_phrase} " in searchable:
             score += 1.5
-        if query_phrase and query_phrase in title:
+        if f" {query_phrase} " in title:
             score += 2.0
         if score > 0:
             result = dict(item)
@@ -207,6 +211,7 @@ def retrieve(collection_name: str, query: str, *, top_k: int = 8, alpha: float =
                                                "metadata": hit.get("metadata") or {},
                                                "vector_score": 0.0, "keyword_score": 0.0})
         current["keyword_score"] = hit["keyword_score"]
+        current["metadata"] = {**current["metadata"], **(hit.get("metadata") or {})}
     rrf_constant = 60
     vector_weight = alpha if "keyword" in succeeded else 1.0
     keyword_weight = 1 - alpha if "vector" in succeeded else 1.0
