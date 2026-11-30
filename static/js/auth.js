@@ -30,6 +30,7 @@ export function syncAuthUi() {
     if (session) session.hidden = true;
     if (forms) forms.hidden = false;
   }
+  document.dispatchEvent(new CustomEvent("quart:auth-changed"));
 }
 
 export function saveAuthSession(data) {

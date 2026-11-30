@@ -21,6 +21,12 @@ from infrastructure.ai.execution import check_cancelled
 logger = logging.getLogger(__name__)
 
 TOKEN_RE = re.compile(r"[\w\d_]+", re.UNICODE)
+_DEFINITION_QUESTION = re.compile(
+    r"^(?:кто\s+так(?:ой|ая|ое|ие)|что\s+такое|что\s+означает(?:\s+термин)?|"
+    r"(?:дайте\s+)?определение(?:\s+термина)?)\s+(.+)$",
+    re.IGNORECASE,
+)
+_ENTRY_END = re.compile(r";|(?=\n[ \t]*(?:\n|\d+(?:\.\d+)*[.)][ \t]+))")
 _vector_slot = BoundedSemaphore(1)
 
 
@@ -57,6 +63,41 @@ def _tokens(text: str) -> List[str]:
     return [token.casefold().replace("ё", "е") for token in TOKEN_RE.findall(text or "") if len(token) > 1 or token.isdigit()]
 
 
+def _definition_term(query: str) -> str | None:
+    question = _DEFINITION_QUESTION.fullmatch(" ".join(query.split()).rstrip("?.!"))
+    if not question:
+        return None
+    term = question[1].strip(' «»"“”').lower().replace("ё", "е")
+    if len(term) <= 100 and re.fullmatch(r"\w+(?:[ -]\w+){0,7}", term):
+        return term
+    return None
+
+
+def _definition_pattern(term: str) -> re.Pattern:
+    label = r"\s+".join(map(re.escape, term.split()))
+    return re.compile(
+        r'(?:^|(?<=;))[ \t]*(?:\d+(?:\.\d+)*[.)][ \t]+|[-*][ \t]+)?'
+        rf'(?P<term>[«“"]?{label}[»”"]?)(?:\s+[-–—]\s+|:[ \t]+)',
+        re.MULTILINE | re.IGNORECASE,
+    )
+
+
+def _definition_span(text: str, pattern: re.Pattern) -> dict | None:
+    # Normalize without changing the character offsets used in citations.
+    normalized = text.translate(str.maketrans("Ёё", "Ее"))
+    for match in pattern.finditer(normalized):
+        start = match.start("term")
+        tail = text[match.end(): start + 601]
+        boundary = _ENTRY_END.search(tail)
+        end = match.end() + (boundary.end() if boundary else len(tail.rstrip()))
+        if end - start > 600:
+            continue
+        body = text[match.end():end].rstrip()
+        if len(_tokens(body)) >= 3 and (boundary or body.endswith((".", "!", "?"))):
+            return {"start": start, "end": end}
+    return None
+
+
 def _searchable_text(item: Dict[str, Any]) -> str:
     meta = item.get("metadata") or {}
     fields = [item.get("document_title") or meta.get("document_title"), meta.get("filename"),
@@ -70,7 +111,9 @@ def _searchable_text(item: Dict[str, Any]) -> str:
 
 def lexical_search(query: str, items: Sequence[Dict[str, Any]], *, limit: int) -> List[Dict[str, Any]]:
     """Ранжировать фрагменты BM25 с бонусами за точную фразу и заголовок."""
-    query_tokens = _tokens(query)
+    term = _definition_term(query)
+    definition = _definition_pattern(term) if term else None
+    query_tokens = _tokens(term or query)
     if not query_tokens or not items:
         return []
     documents = [_tokens(_searchable_text(item)) for item in items]
@@ -107,8 +150,12 @@ def lexical_search(query: str, items: Sequence[Dict[str, Any]], *, limit: int) -
         if score > 0:
             result = dict(item)
             result["keyword_score"] = round(score, 6)
+            if definition:
+                span = _definition_span(item.get("text") or "", definition)
+                if span:
+                    result["definition_span"] = span
             ranked.append(result)
-    ranked.sort(key=lambda item: (-item["keyword_score"], item.get("id", "")))
+    ranked.sort(key=lambda item: ("definition_span" not in item, -item["keyword_score"], item.get("id", "")))
     return ranked[:limit]
 
 
@@ -182,14 +229,18 @@ def retrieve(collection_name: str, query: str, *, top_k: int = 8, alpha: float =
             logger.warning("Vector retrieval unavailable: %s", exc)
             errors.append(f"Векторный поиск недоступен: {exc}")
     # In vector mode, lexical fallback still provides a useful local search.
-    if mode in {"hybrid", "keyword"} or not vector_hits:
+    definitions_only = mode == "vector" and bool(vector_hits)
+    if not definitions_only or _definition_term(query):
         check_cancelled()
         try:
             lexical_candidates = chunk_store.all_chunks(collection_name)
             if scope is not None:
                 lexical_candidates = [item for item in lexical_candidates if _document_id(item) in scope]
             keyword_hits = lexical_search(query, lexical_candidates, limit=candidate_count)
-            succeeded.append("keyword")
+            if definitions_only:
+                keyword_hits = [hit for hit in keyword_hits if "definition_span" in hit]
+            if not definitions_only or keyword_hits:
+                succeeded.append("keyword")
         except Exception as exc:
             logger.warning("Keyword retrieval unavailable: %s", exc)
             errors.append("Лексический поиск недоступен")
@@ -212,6 +263,9 @@ def retrieve(collection_name: str, query: str, *, top_k: int = 8, alpha: float =
                                                "vector_score": 0.0, "keyword_score": 0.0})
         current["keyword_score"] = hit["keyword_score"]
         current["metadata"] = {**current["metadata"], **(hit.get("metadata") or {})}
+        if "definition_span" in hit:
+            current["text"] = hit.get("text") or ""
+            current["definition_span"] = hit["definition_span"]
     rrf_constant = 60
     vector_weight = alpha if "keyword" in succeeded else 1.0
     keyword_weight = 1 - alpha if "vector" in succeeded else 1.0
@@ -223,7 +277,9 @@ def retrieve(collection_name: str, query: str, *, top_k: int = 8, alpha: float =
             score += keyword_weight / (rrf_constant + keyword_rank[chunk_id])
         item["hybrid_score"] = round(score, 6)
         item["match"] = {"vector_rank": vector_rank.get(chunk_id), "keyword_rank": keyword_rank.get(chunk_id)}
-    ranked = sorted(merged.values(), key=lambda item: (-item["hybrid_score"], item["id"]))
+    ranked = sorted(merged.values(), key=lambda item: (
+        "definition_span" not in item, -item["hybrid_score"], item["id"],
+    ))
     results, duplicates = diversify(ranked, k)
     return {"results": results, "retrieval": {
         "mode": "+".join(succeeded), "requested_mode": mode, "warnings": errors,

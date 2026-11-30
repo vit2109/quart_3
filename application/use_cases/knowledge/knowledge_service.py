@@ -602,7 +602,8 @@ class KnowledgeService:
             }
 
         sources = []
-        for i, hit in enumerate(hits, start=1):
+        definitions = [hit for hit in hits if hit.get("definition_span")]
+        for i, hit in enumerate(definitions or hits, start=1):
             meta = hit.get("metadata") or {}
             title = meta.get("document_title") or meta.get("filename") or hit["id"]
             sources.append(
@@ -623,6 +624,7 @@ class KnowledgeService:
                     "document_created_at": meta.get("document_created_at"),
                     "preview": (hit.get("text") or "")[:240],
                     "text": hit.get("text") or "",
+                    **({"definition_span": hit["definition_span"]} if definitions else {}),
                 }
             )
 

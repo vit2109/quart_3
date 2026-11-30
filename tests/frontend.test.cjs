@@ -52,6 +52,21 @@ async function environment(file, { elements = {}, fetch = async () => new Respon
   return { exports: module.namespace, core, document, window, storage };
 }
 
+test('model preparation refreshes the catalogue for local mode without a login', async () => {
+  const requests = [];
+  const env = await environment('model-setup.js', {
+    fetch: async url => {
+      requests.push(url);
+      return new Response(JSON.stringify({data: {status: 'ready'}}));
+    },
+  });
+  env.exports.setupModelStatus();
+  const ready = new Promise(resolve => env.document.addEventListener('quart:models-ready', resolve, {once: true}));
+  env.document.dispatchEvent(new CustomEvent('quart:auth-changed'));
+  await ready;
+  assert.deepEqual(requests, ['/api/v1/knowledge/model-setup']);
+});
+
 function deferredFetch() {
   const pending = new Map();
   return {

@@ -69,10 +69,17 @@ def plan_context(context: dict, question: str, system: str, *, count_tokens: Cal
     # Remove repeated audit fields from the inference copy only. Full audit
     # records remain with the caller; fact values are never rounded or rewritten.
     sources = work.get("knowledge_sources") or []
+    focused_sources = set()
     for source in sources:
+        definition = source.pop("definition_span", None)
         for key in list(source):
             if key not in {"source_id", "document_id", "document_title", "page_number", "text", "section_title"}:
                 source.pop(key)
+        if definition:
+            start, end = definition["start"], definition["end"]
+            text = source["text"]
+            source.update(text=text[start:end], char_start=start, char_end=end, excerpted=True)
+            focused_sources.add(id(source))
     originals = {id(source): source.get("text", "") for source in sources}
     table = work.get("table_result") or {}
     for key in ("question", "selection", "source_snapshot", "explanation", "plan", "result_warning"):
@@ -136,7 +143,7 @@ def plan_context(context: dict, question: str, system: str, *, count_tokens: Cal
         # Retain the best source. Exact excerpt offsets remain relative to the
         # retrieved chunk, and the full chunk is retained in the audit record.
         for source in reversed(sources):
-            if len(source.get("text", "")) > 160:
+            if id(source) not in focused_sources and len(source.get("text", "")) > 160:
                 text, start, end = evidence_excerpt(originals[id(source)], question, max(160, len(source["text"]) // 2))
                 source.update(text=text, char_start=start, char_end=end, excerpted=True)
                 mark("source_excerpts")

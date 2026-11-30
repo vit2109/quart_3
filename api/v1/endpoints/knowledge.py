@@ -5,7 +5,7 @@ import logging
 from datetime import date
 from typing import Any, Dict, Optional
 
-from fastapi import APIRouter, File, Form, HTTPException, Query, UploadFile
+from fastapi import APIRouter, File, Form, HTTPException, Query, Request, UploadFile
 from pydantic import BaseModel, Field
 
 from api.deps import AdminDep, AnalystDep, ViewerDep
@@ -61,6 +61,18 @@ async def knowledge_models(_user: ViewerDep):
     from infrastructure.ai.model_manager import list_selectable_models
 
     return {"status": "success", "data": await asyncio.to_thread(list_selectable_models)}
+
+
+@router.get("/model-setup")
+async def model_setup_status(request: Request, _user: ViewerDep):
+    return {"status": "success", "data": request.app.state.model_setup.status}
+
+
+@router.post("/model-setup")
+async def retry_model_setup(request: Request, _user: AnalystDep):
+    setup = request.app.state.model_setup
+    setup.start()
+    return {"status": "success", "data": setup.status}
 
 
 @router.get("/stats")

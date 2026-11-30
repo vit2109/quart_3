@@ -7,7 +7,7 @@
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Sans:wght@400;500;600;700&family=IBM+Plex+Mono:wght@400;500&display=swap" rel="stylesheet" />
-  <link rel="stylesheet" href="/static/css/app.css" />
+  <link rel="stylesheet" href="/static/css/app.css?v=20261126.2" />
 </head>
 <body>
   <header class="topbar">
@@ -304,6 +304,10 @@
           <p>Сводки, динамика, качество данных и AI — в одном месте. Выберите задачу, настройте фильтры и запустите расчёт.</p>
         </header>
 
+        <div class="model-setup" data-model-setup hidden>
+          <p class="field-hint" data-model-setup-status aria-live="polite"></p>
+          <button type="button" class="btn btn-secondary btn-sm" data-retry-model-setup hidden>Повторить подготовку моделей</button>
+        </div>
         <form id="analysisForm" class="control-surface">
           <p class="active-dataset-bar">Активный набор: <strong class="active-dataset-label">—</strong></p>
           <input type="hidden" name="dataset_id" id="analysisDatasetId" value="1" />
@@ -630,7 +634,7 @@
               </label>
               <p class="field-hint">LLM строит безопасный Polars-план (фильтры, группировки, агрегации).</p>
             </div>
-            <div id="opt-ai" hidden>
+            <div id="opt-analysis-model" class="stack-form model-controls" hidden>
               <label>
                 <span class="field-label-row">
                   <span>Модель LLM</span>
@@ -640,6 +644,10 @@
                   <option value="">По умолчанию (.env)</option>
                 </select>
               </label>
+              <button type="button" class="linkish" id="refreshAiModels">Обновить список моделей</button>
+              <p class="field-hint" id="aiModelsHint" aria-live="polite"></p>
+            </div>
+            <div id="opt-ai" hidden>
               <label>
                 <span>Фокус анализа (опционально)</span>
                 <textarea name="question" rows="3" placeholder="Например: сравни регионы по входящим вызовам и потерянным звонкам, выдели риски и рекомендации"></textarea>
@@ -940,6 +948,10 @@
         <div class="knowledge-stats" id="knowledgeStats">
           <span class="meta">Загрузка статистики…</span>
         </div>
+        <div class="model-setup" data-model-setup hidden>
+          <p class="field-hint" data-model-setup-status aria-live="polite"></p>
+          <button type="button" class="btn btn-secondary btn-sm" data-retry-model-setup hidden>Повторить подготовку моделей</button>
+        </div>
 
         <div class="knowledge-grid">
           <article class="control-surface knowledge-card">
@@ -960,7 +972,6 @@
               <p class="active-dataset-bar field-full">Индексировать активный табличный набор: <strong class="active-dataset-label">—</strong></p>
               <button type="submit" class="btn btn-secondary">Добавить активный набор</button>
             </form>
-            <section id="knowledgeTasks" aria-label="Задачи индексации" aria-live="polite"></section>
           </article>
 
           <article class="control-surface knowledge-card">
@@ -1003,6 +1014,7 @@
                 </select>
                 <small class="field-hint" id="knowledgeModelHint"></small>
               </label>
+              <button type="button" class="linkish" id="refreshKnowledgeModels" hidden>Обновить список моделей</button>
               <div class="actions-row">
                 <button type="submit" class="btn btn-primary">Найти</button>
               </div>
@@ -1012,6 +1024,14 @@
             </div>
           </article>
         </div>
+
+        <section class="knowledge-activity" id="knowledgeActivity" aria-label="Задачи индексации" hidden>
+          <div id="knowledgeTasks" class="knowledge-task-list" aria-live="polite" hidden></div>
+          <details id="knowledgeHistory" hidden>
+            <summary id="knowledgeHistorySummary">История индексации</summary>
+            <div id="knowledgeHistoryItems" class="knowledge-task-list"></div>
+          </details>
+        </section>
 
         <article class="control-surface knowledge-admin">
           <div class="list-head">
@@ -1085,7 +1105,7 @@
 
   <script src="/static/js/vendor/chart.umd.min.js"></script>
   <script src="/static/js/analysis-views.js"></script>
-  <script src="/static/js/app.js" type="module"></script>
-  <script src="/static/js/knowledge.js" type="module"></script>
+  <script src="/static/js/app.js?v=20261126.2" type="module"></script>
+  <script src="/static/js/knowledge.js?v=20261126" type="module"></script>
 </body>
 </html>

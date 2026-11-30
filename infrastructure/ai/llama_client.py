@@ -59,6 +59,12 @@ class LocalLLMClient:
     def _detect_backend(self) -> str:
         if self._profile.selected_format == "transformers":
             return "transformers"
+        if self._profile.selected_format == "gguf":
+            try:
+                import llama_cpp  # noqa: F401
+            except (ImportError, OSError):
+                return "transformers"
+            return "llama_cpp"
         preferred = self._preferred_backend()
         if preferred == "llama_cpp":
             return "llama_cpp"
@@ -93,6 +99,19 @@ class LocalLLMClient:
                 "Нет доступного LLM-бэкенда. Установите transformers+torch "
                 "или llama-cpp-python (на Windows — с Build Tools)."
             ) from e
+
+    def prepare_model_files(self) -> None:
+        """Check or download the files needed by this profile without loading weights."""
+        backend = self._detect_backend()
+        if backend == "llama_cpp":
+            ensure_gguf_model(self._profile)
+            return
+        gguf = resolve_gguf_path(self._profile)
+        if gguf.is_file() and gguf.stat().st_size >= 1_000_000:
+            return
+        from infrastructure.ai.model_manager import ensure_transformers_model
+
+        ensure_transformers_model(self._profile)
 
     async def ensure_backend(self) -> Dict[str, str]:
         backend = self._detect_backend()

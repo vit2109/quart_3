@@ -62,6 +62,11 @@ async def lifespan(app: FastAPI):
     user_store.ensure_default_users()
 
     start_scheduler()
+    from application.use_cases.ai.model_setup import ModelSetup
+
+    model_setup = app.state.model_setup = ModelSetup()
+    if settings.AI_PREPARE_ON_STARTUP:
+        model_setup.start()
 
     if settings.CHROMA_STARTUP_CHECK:
         try:
@@ -81,6 +86,7 @@ async def lifespan(app: FastAPI):
 
     yield
 
+    model_setup.cancel()
     stop_scheduler()
 
     # Shutdown

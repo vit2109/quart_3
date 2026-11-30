@@ -21,6 +21,29 @@ def test_lexical_search_prefers_exact_phrase_and_title():
     assert ranked[0]["keyword_score"] > ranked[-1]["keyword_score"]
 
 
+@pytest.mark.parametrize("mode", ["hybrid", "vector", "keyword"])
+def test_definition_outranks_mentions_and_incomplete_overlap(monkeypatch, mode):
+    legal = "В предыдущем пункте описана сеть.\n12) Оператор связи — организация,\nкоторая оказывает услуги по лицензии;\n13) Другой термин — соседний пункт."
+    items = [
+        _item("partial", legal.split("\nкоторая")[0], document_id="law"),
+        _item("complete", legal, document_id="law"),
+        _item("mention", "Кто такой оператор связи? " + "Оператор связи обязан подать отчёт. " * 4),
+    ]
+    monkeypatch.setattr(hybrid_search.chunk_store, "all_chunks", lambda collection: items)
+    monkeypatch.setattr(hybrid_search.chroma_client, "vector_search",
+                        lambda *a, **k: [{**items[-1], "vector_score": .9}])
+
+    hit, = hybrid_search.retrieve(
+        "quart_knowledge", "Кто такой оператор связи?", top_k=1, mode=mode,
+    )["results"]
+
+    assert hit["id"] == "complete"
+    span = hit["definition_span"]
+    assert hit["text"][span["start"]:span["end"]] == (
+        "Оператор связи — организация,\nкоторая оказывает услуги по лицензии;"
+    )
+
+
 def test_hybrid_search_filters_lexical_candidates_by_document(monkeypatch):
     items = [
         _item("wanted", "регламент обработки обращений", document_id="doc-1"),

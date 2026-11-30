@@ -21,6 +21,32 @@ def test_no_evidence_never_calls_llm():
     service.llm.generate_context_sync.assert_not_called()
 
 
+def test_definition_reaches_model_as_exact_excerpt_with_original_offset():
+    service = KnowledgeService()
+    prefix = "Предыдущий пункт.\n12) "
+    definition = "Оператор связи — организация, оказывающая услуги по лицензии;"
+    text = prefix + definition + "\n13) Соседний пункт."
+    service.llm = MagicMock()
+
+    def generate(context, question, **kwargs):
+        plan = plan_context(context, question, kwargs["system"], count_tokens=lambda _: 50,
+                            context_size=1000, output_tokens=256)
+        assert [s["text"] for s in plan["context"]["knowledge_sources"]] == [definition]
+        return {**plan, "text": "Ответ [K1]"}
+
+    service.llm.generate_context_sync.side_effect = generate
+    result = service._answer_blocking("Кто такой оператор связи?", "hybrid", {"results": [
+        {"id": "complete", "text": text, "metadata": {"document_title": "Закон", "page_number": 2},
+         "definition_span": {"start": len(prefix), "end": len(prefix) + len(definition)}},
+        {"id": "noise", "text": "Оператор связи обязан подать отчёт."},
+    ]})
+    source, = result["sources"]
+    assert source["excerpt"] == definition
+    assert source["excerpt_start"] == len(prefix)
+    assert source["text"] == text
+    assert source["page_number"] == 2
+
+
 def test_rag_returns_only_used_sources_with_exact_excerpts_and_diagnostics():
     service = KnowledgeService()
     text = "Общие условия. " * 150 + "Оплата по квитанции 7654321: 15000 рублей." + " Дополнение." * 100

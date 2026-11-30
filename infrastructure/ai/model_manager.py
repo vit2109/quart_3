@@ -8,6 +8,7 @@ from typing import Dict, Optional, Tuple
 
 from core.config import settings
 from core.exceptions import AIError, ValidationError
+from core.task_progress import progress
 from infrastructure.ai.device_utils import (
     cuda_available,
     resolve_llm_device,
@@ -16,6 +17,7 @@ from infrastructure.ai.device_utils import (
 from infrastructure.ai.model_config import ModelProfileConfig, resolve_model_profile
 
 logger = logging.getLogger(__name__)
+_download_lock = threading.Lock()
 
 
 def models_dir(profile: Optional[ModelProfileConfig] = None) -> Path:
@@ -30,11 +32,11 @@ def resolve_gguf_path(profile: Optional[ModelProfileConfig] = None) -> Path:
     cfg = profile or resolve_model_profile("main")
     if cfg.llama_model_path:
         configured = Path(cfg.llama_model_path)
-        if configured.exists():
+        if cfg.selected_format == "gguf" or configured.is_file():
             return configured.resolve()
-        alt = Path.cwd() / configured
-        if alt.exists():
-            return alt.resolve()
+        portable = Path(cfg.llama_models_dir) / configured.name
+        if portable.is_file():
+            return portable.resolve()
     return (models_dir(cfg) / cfg.llama_gguf_file).resolve()
 
 
@@ -96,13 +98,17 @@ def list_selectable_models() -> list[dict]:
     """Локальные GGUF и полностью скачанные каталоги Transformers."""
     items = list_local_models()
     cfg = resolve_model_profile("main")
-    root = models_dir(cfg) / "hf"
+    root = models_dir(cfg)
     configured = Path(cfg.transformers_model_id)
-    candidates = [configured, *sorted(root.glob("*"))]
+    candidates = [configured]
+    candidates.extend(
+        config.parent for config in sorted(root.rglob("config.json"))
+        if not any(part.startswith(".") or part == "embedding" for part in config.relative_to(root).parts)
+    )
     seen = set()
     for candidate in candidates:
         path = candidate.resolve()
-        if path in seen or not _complete_transformers_model(path):
+        if path in seen or not _ready_transformers_model(path) or not _is_language_model(path):
             continue
         seen.add(path)
         items.append({
@@ -111,6 +117,21 @@ def list_selectable_models() -> list[dict]:
             "is_default": False, "source": "local",
         })
     return items
+
+
+def _is_language_model(path: Path) -> bool:
+    try:
+        config = json.loads((path / "config.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return False
+    if not isinstance(config, dict):
+        return False
+    architectures = config.get("architectures") or []
+    return bool(
+        "AutoModelForCausalLM" in (config.get("auto_map") or {})
+        or any("ForCausalLM" in architecture or architecture == "GPT2LMHeadModel"
+               for architecture in architectures if isinstance(architecture, str))
+    )
 
 
 def validate_model_selection(path: str) -> str:
@@ -124,7 +145,7 @@ def ensure_gguf_model(profile: Optional[ModelProfileConfig] = None) -> Path:
     """Скачивает GGUF с Hugging Face, если файла нет локально."""
     cfg = profile or resolve_model_profile("main")
     target = resolve_gguf_path(cfg)
-    if target.exists() and target.stat().st_size > 1_000_000:
+    if target.is_file() and target.stat().st_size >= 1_000_000:
         return target
 
     if cfg.selected_format == "gguf":
@@ -133,7 +154,6 @@ def ensure_gguf_model(profile: Optional[ModelProfileConfig] = None) -> Path:
     if not settings.LLM_ALLOW_DOWNLOAD:
         raise AIError("GGUF-модель отсутствует локально. Подготовьте модель до запуска сервера.")
 
-    target.parent.mkdir(parents=True, exist_ok=True)
     repo = cfg.llama_hf_repo
     filename = cfg.llama_gguf_file
     logger.info("Downloading GGUF %s/%s -> %s", repo, filename, target)
@@ -145,59 +165,61 @@ def ensure_gguf_model(profile: Optional[ModelProfileConfig] = None) -> Path:
             "Для скачивания GGUF нужен huggingface-hub. Выполните: uv add huggingface-hub"
         ) from e
 
-    try:
-        downloaded = hf_hub_download(
-            repo_id=repo,
-            filename=filename,
-            local_dir=str(models_dir(cfg)),
-        )
-        downloaded_path = Path(downloaded)
-        if downloaded_path.resolve() != target.resolve() and not target.exists():
-            target.write_bytes(downloaded_path.read_bytes())
-        if not target.exists():
-            candidate = models_dir(cfg) / filename
-            if candidate.exists():
-                return candidate.resolve()
-            raise FileNotFoundError(str(downloaded_path))
-        logger.info("GGUF ready: %s (%.1f MB)", target, target.stat().st_size / 1e6)
-        return target.resolve()
-    except Exception as e:
-        raise AIError(f"Не удалось скачать GGUF-модель ({repo}/{filename}): {e}") from e
+    with _download_lock:
+        target = resolve_gguf_path(cfg)
+        if target.is_file() and target.stat().st_size >= 1_000_000:
+            return target
+        try:
+            progress("model_download", f"Скачивание модели {filename}")
+            downloaded = Path(hf_hub_download(repo_id=repo, filename=filename, local_dir=str(models_dir(cfg))))
+            if not downloaded.is_file() or downloaded.stat().st_size < 1_000_000:
+                raise OSError("получен неполный файл весов")
+            return downloaded.resolve()
+        except Exception as exc:
+            raise AIError(f"Не удалось скачать GGUF-модель {filename}: {exc}") from exc
 
 
 def ensure_transformers_model(profile: Optional[ModelProfileConfig] = None) -> str:
-    """
-    Гарантирует наличие модели Hugging Face для transformers.
-    Возвращает model_id (кэш HF скачает веса при первой загрузке).
-    """
+    """Вернуть готовый локальный каталог или скачать недостающие файлы."""
     cfg = profile or resolve_model_profile("main")
     model_id = cfg.transformers_model_id
-    local_dir = models_dir(cfg) / "hf" / model_id.replace("/", "__")
-    for candidate in (Path(model_id), local_dir):
-        if _complete_transformers_model(candidate):
+    configured = Path(model_id)
+    model_root = models_dir(cfg)
+    local_path = configured.is_absolute() or model_id.startswith(("./", "../", ".\\", "..\\")) or "\\" in model_id
+    folder_name = configured.name if local_path else model_id.replace("/", "__")
+    local_dir = model_root / "hf" / folder_name
+    for candidate in (configured, local_dir, model_root / folder_name):
+        if _ready_transformers_model(candidate):
             return str(candidate.resolve())
-    if cfg.selected_format or not settings.LLM_ALLOW_DOWNLOAD:
+    if cfg.selected_format or local_path or not settings.LLM_ALLOW_DOWNLOAD:
         raise AIError(
             f"Модель {model_id} не подготовлена локально. "
-            "Для Qwen2.5-1.5B-Instruct выполните .venv/Scripts/python.exe scripts/prepare_llm_model.py "
-            "до запуска сервера. Скачивание во время запроса отключено."
+            "Проверьте папку модели, TRANSFORMERS_MODEL_ID и LLM_ALLOW_DOWNLOAD."
         )
-    try:
-        from huggingface_hub import snapshot_download
-    except ImportError:
-        return model_id
+    with _download_lock:
+        if _ready_transformers_model(local_dir):
+            return str(local_dir.resolve())
+        try:
+            from huggingface_hub import snapshot_download
 
-    try:
-        logger.info("Downloading transformers model %s ...", model_id)
-        path = snapshot_download(
-            repo_id=model_id,
-            local_dir=str(local_dir),
-            ignore_patterns=["*.gguf", "*.bin.index.json"],
-        )
-        return path
-    except Exception as e:
-        logger.warning("snapshot_download failed (%s), will rely on HF cache", e)
-        return model_id
+            progress("model_download", f"Скачивание модели {model_id}")
+            snapshot_download(
+                repo_id=model_id, local_dir=str(local_dir), max_workers=2,
+                allow_patterns=["*.json", "*.safetensors", "*.txt", "*.model", "*.jinja", "*.py"],
+            )
+            if not _ready_transformers_model(local_dir):
+                raise OSError("в каталоге нет полного комплекта весов и токенизатора")
+            return str(local_dir.resolve())
+        except Exception as exc:
+            raise AIError(f"Не удалось скачать модель {model_id}: {exc}") from exc
+
+
+def _ready_transformers_model(path: Path) -> bool:
+    return _complete_transformers_model(path) and any(
+        (path / name).is_file()
+        for name in ("tokenizer.json", "tokenizer.model", "spiece.model", "sentencepiece.bpe.model",
+                     "vocab.txt", "vocab.json", "tekken.json")
+    )
 
 
 def _complete_transformers_model(path: Path) -> bool:
@@ -390,9 +412,9 @@ def get_transformers_pipeline(profile: Optional[ModelProfileConfig] = None):
             "Нужны пакеты transformers и torch. Выполните: uv add transformers torch"
         ) from e
 
-    prefer_gguf = cfg.selected_format != "transformers" and (
-        resolve_gguf_path(cfg).exists() or bool(cfg.llama_model_path)
-    )
+    prefer_gguf = cfg.selected_format != "transformers" and resolve_gguf_path(cfg).is_file()
+    if cfg.selected_format == "gguf" and not prefer_gguf:
+        raise AIError("Выбранный GGUF-файл отсутствует.")
     cache_key = _transformers_cache_key(cfg)
 
     with _tf_lock:

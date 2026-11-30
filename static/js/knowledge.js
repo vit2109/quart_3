@@ -292,10 +292,20 @@ const indexTasks = new Map();
 
 function renderIndexTasks() {
   const box = $("#knowledgeTasks");
-  if (!box) return;
+  const history = $("#knowledgeHistoryItems");
+  if (!box || !history) return;
   const all = [...indexTasks.values()].reverse();
-  const tasks = all.filter(t => t.active).concat(all.filter(t => !t.active).slice(0, 5));
-  box.innerHTML = tasks.map(({ label, run, active }) => {
+  const active = all.filter(task => task.active);
+  const completed = all.filter(task => !task.active).slice(0, 10);
+  $("#knowledgeActivity").hidden = !active.length && !completed.length;
+  box.hidden = !active.length;
+  $("#knowledgeHistory").hidden = !completed.length;
+  $("#knowledgeHistorySummary").textContent = `История индексации (${completed.length})`;
+  box.innerHTML = active.map(renderIndexTask).join("");
+  history.innerHTML = completed.map(renderIndexTask).join("");
+}
+
+function renderIndexTask({ label, run, active }) {
     const failed = run.status === "failed";
     const result = run.result || {};
     const summary = failed
@@ -306,7 +316,6 @@ function renderIndexTasks() {
       active ? runStatus(run, "Индексация") :
         `<p class="${failed ? "result-error" : "result-meta"}">${escapeHtml(final)}</p>`
     }</div>`;
-  }).join("");
 }
 
 async function pollKnowledgeJob(jobId, label, initial = { status: "pending" }) {
@@ -360,21 +369,27 @@ async function updateModelField() {
   if (!field) return;
   field.hidden = !$("#knowledgeSearchWithLlm").checked;
   const select = $("#knowledgeModelSelect");
-  if (field.hidden || select.dataset.loaded || select.disabled) return;
+  const refresh = $("#refreshKnowledgeModels");
+  refresh.hidden = field.hidden;
+  if (field.hidden || select.disabled) return;
   const hint = $("#knowledgeModelHint");
   select.disabled = true;
+  refresh.disabled = true;
   try {
     const { data: models } = await q().api("/knowledge/models");
+    const current = select.value;
+    select.options.length = 1;
     for (const model of models) {
       const label = `${model.label || model.name} · ${model.type === "gguf" ? "GGUF" : "Transformers"}`;
       select.add(new Option(label, model.path));
     }
+    if (models.some(model => model.path === current)) select.value = current;
     hint.textContent = models.length ? "" : "Локальные модели для выбора не найдены.";
-    select.dataset.loaded = "1";
   } catch {
     hint.textContent = "Список моделей недоступен. Можно использовать настройки сервера.";
   } finally {
     select.disabled = false;
+    refresh.disabled = false;
   }
 }
 
@@ -391,6 +406,8 @@ function setupKnowledge() {
 
   setupDropzone();
   $("#knowledgeSearchWithLlm")?.addEventListener?.("change", updateModelField);
+  $("#refreshKnowledgeModels")?.addEventListener("click", updateModelField);
+  document.addEventListener("quart:models-ready", updateModelField);
 
   $("#knowledgeUploadForm")?.addEventListener("submit", async (e) => {
     e.preventDefault();
@@ -618,12 +635,12 @@ function setupKnowledge() {
     }
   });
 
-  document.querySelectorAll(".nav-link[data-panel='knowledge']").forEach((btn) => {
-    btn.addEventListener("click", () => {
+  document.addEventListener("quart:panel-shown", (event) => {
+    if (event.detail.panel === "knowledge") {
       loadKnowledgePanel();
       restoreIndexTasks();
       updateModelField();
-    });
+    }
   });
 
   document.addEventListener("quart:highlight-knowledge-doc", (ev) => {

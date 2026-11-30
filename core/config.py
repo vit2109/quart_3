@@ -49,6 +49,7 @@ class Settings(BaseSettings):
     LLM_MODEL: Optional[str] = None  # устаревший alias, см. LLAMA_MODEL_PATH
     LLM_TIMEOUT: int = 900
     LLM_ALLOW_DOWNLOAD: bool = True
+    AI_PREPARE_ON_STARTUP: bool = True
     LLM_TORCH_THREADS: int = 4
     LLM_MAX_TOKENS: int = 800
     LLM_TEMPERATURE: float = 0.4
@@ -58,6 +59,8 @@ class Settings(BaseSettings):
     LLM_MIN_RESPONSE_TOKENS: int = 128
     LLM_CONTEXT_SAFETY_TOKENS: int = 32
     EMBEDDING_MODEL: str = "sentence-transformers/all-MiniLM-L6-v2"
+    EMBEDDING_ALLOW_DOWNLOAD: bool = True
+    EMBEDDING_MODEL_REPO: Optional[str] = None  # источник для восстановления локального каталога
     
     # RAG
     CHROMA_PERSIST_DIR: str = "./chroma_db"

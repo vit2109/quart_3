@@ -49,13 +49,15 @@ import {
   setupAnalysis,
   setupMethodOptions,
   syncExploreModeUi,
-} from "./analysis.js";
+} from "./analysis.js?v=20261126";
 import {
   bindReportColumnsLoaded,
   loadReports,
   renderReportTables,
   setupReports,
 } from "./reports.js";
+
+import { setupModelStatus } from "./model-setup.js?v=20261126.2";
 
 let exportRequest = null;
 
@@ -495,6 +497,7 @@ function init() {
     setupReports({ listHasRows, setupFilterList });
     setupExport();
     setupDrillDown();
+    setupModelStatus();
     syncAuthUi();
     checkHealth();
     loadDatasets().catch((err) => toast(err.message, true));

@@ -99,7 +99,7 @@ class UnifiedContextService:
                 hits = search.get("results") or []
                 retrieval = search.get("retrieval")
             hits = sorted({h["id"]: h for h in hits}.values(),
-                          key=lambda h: (-float(h.get("hybrid_score") or 0), h["id"]))[:knowledge_top_k]
+                          key=lambda h: ("definition_span" not in h, -float(h.get("hybrid_score") or 0), h["id"]))[:knowledge_top_k]
             for i, hit in enumerate(hits, 1):
                 meta = hit.get("metadata") or {}
                 document = document_store.get_document(meta["document_id"]) if meta.get("document_id") else None
@@ -112,6 +112,7 @@ class UnifiedContextService:
                     "document_title": meta.get("document_title") or meta.get("filename") or hit.get("id"),
                     "page_number": meta.get("page_number"), "section_title": meta.get("section_title"),
                     "text": hit.get("text") or "", "preview": (hit.get("text") or "")[:240],
+                    **({"definition_span": hit["definition_span"]} if "definition_span" in hit else {}),
                 })
             generated = llm.generate_context_sync({
                 "overview": {"dataset_id": dataset_id, "dataset_name": item.get("name")},

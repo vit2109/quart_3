@@ -36,11 +36,15 @@ import { setupAnalysisWorkflow } from "./analysis-workflow.js";
 
 export async function loadAiModels() {
   const select = $("#aiModelSelect");
-  if (!select) return;
-  const current = select.value;
+  if (!select || select.dataset.loading) return;
+  const hint = $("#aiModelsHint");
+  const refresh = $("#refreshAiModels");
+  select.dataset.loading = "1";
+  if (refresh) refresh.disabled = true;
   try {
     const resp = await api("/analysis/ai/models", { timeoutMs: 15000 });
     const models = resp?.data || [];
+    const current = select.value;
     select.replaceChildren();
     const defaultOpt = document.createElement("option");
     defaultOpt.value = "";
@@ -55,14 +59,18 @@ export async function loadAiModels() {
       const label = m.label || m.name;
       const size = m.size_mb ? ` · ${m.size_mb} MB` : "";
       const def = m.is_default ? " ★" : "";
-      opt.textContent = `${label}${size}${def}`;
+      opt.textContent = `${label} · ${m.type === "gguf" ? "GGUF" : "Transformers"}${size}${def}`;
       select.appendChild(opt);
     });
     if (current && [...select.options].some((o) => o.value === current)) {
       select.value = current;
     }
+    if (hint) hint.textContent = models.length ? "" : "Модели в каталоге models пока не найдены.";
   } catch (err) {
-    console.warn("loadAiModels:", err);
+    if (hint) hint.textContent = `Список моделей недоступен. ${err.message}`;
+  } finally {
+    delete select.dataset.loading;
+    if (refresh) refresh.disabled = false;
   }
 }
 
@@ -433,10 +441,11 @@ export function setupMethodOptions() {
     hide("#opt-compare", method !== "compare");
     hide("#opt-nl-query", method !== "nl-query");
     hide("#opt-ai", method !== "ai");
+    hide("#opt-analysis-model", !["ai", "nl-query"].includes(method));
     hide("#opt-knowledge-sources", !["ai", "nl-query"].includes(method));
     hide("#opt-sql", method !== "sql");
     if (method === "explore") syncExploreModeUi();
-    if (method === "ai") loadAiModels();
+    if (["ai", "nl-query"].includes(method)) loadAiModels();
     $$("#analysisMethodGroups .method-chip").forEach((btn) => {
       btn.classList.toggle("is-active", btn.dataset.method === method);
       btn.setAttribute("aria-pressed", String(btn.dataset.method === method));
@@ -619,7 +628,7 @@ export async function runAnalysis(form, { signal } = {}) {
         break;
       }
       path = `/analysis/nl-query/${datasetId}`;
-      options.json = { question, filters };
+      options.json = { question, filters, model_path: fd.get("ai_model_path") || null };
       options.timeoutMs = 900000;
       break;
     }
@@ -743,6 +752,8 @@ export async function refreshAiHealth(hintEl) {
 }
 
 export function bindAnalysisColumnsLoaded() {
+  $("#refreshAiModels")?.addEventListener("click", loadAiModels);
+  document.addEventListener("quart:models-ready", loadAiModels);
   document.addEventListener("quart:columns-loaded", (e) => {
     renderAnalysisExplorePickers(e.detail.columns || []);
   });

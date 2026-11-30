@@ -62,6 +62,7 @@ class NLQueryRequest(BaseModel):
 
     question: str = Field(min_length=3, max_length=2000)
     filters: List[FilterSpec] = Field(default_factory=list)
+    model_path: Optional[str] = None
 
 
 class StatisticsRequest(BaseModel):
@@ -400,7 +401,7 @@ async def nl_query_dataset(
     from application.use_cases.ai.nl_query_service import NLQueryService
 
     try:
-        result = await NLQueryService().query(
+        result = await NLQueryService(model_path=body.model_path).query(
             dataset_id,
             body.question,
             user_email=current_user.email,
