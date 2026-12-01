@@ -207,27 +207,64 @@ function renderSearchHit(r) {
     </div>`;
 }
 
+function renderTableEvidence(table) {
+  if (!table) return "";
+  const columns = table.columns || [];
+  const rows = table.rows || [];
+  const period = table.plan?.period;
+  const snapshot = table.source_snapshot || {};
+  const coverage = [
+    snapshot.file && snapshot.file !== table.title ? snapshot.file : "",
+    snapshot.sheet ? `лист «${snapshot.sheet}»` : "",
+    period ? `«${period.column}»: ${period.start} — ${period.end} включительно` : "",
+    `строк после отбора: ${table.filtered_rows} из ${table.source_rows}`,
+  ].filter(Boolean);
+  const head = columns.map(column => `<th scope="col">${escapeHtml(column)}</th>`).join("");
+  const cells = rows.map(row => `<tr>${columns.map(column =>
+    `<td>${escapeHtml(q().formatCell?.(row[column]) ?? (row[column] ?? "—"))}</td>`
+  ).join("")}</tr>`).join("");
+  return `<div class="search-hit">
+    <h3>[${escapeHtml(table.source_id)}] ${escapeHtml(table.title || snapshot.file || "Расчёт по таблице")}</h3>
+    <p class="result-meta">${escapeHtml(coverage.join(" · "))}</p>
+    ${table.result_truncated ? `<p class="result-meta">Показано ${rows.length} из ${escapeHtml(table.total_rows)} строк результата.</p>` : ""}
+    ${rows.length ? `<div class="table-scroll"><table class="data-table"><thead><tr>${head}</tr></thead><tbody>${cells}</tbody></table></div>`
+      : '<p class="result-placeholder">По заданным условиям строки не найдены.</p>'}
+    <details class="search-raw-details"><summary>Условия расчёта</summary><p>${escapeHtml(table.explanation || "")}</p></details>
+  </div>`;
+}
+
 function renderAskResult(data) {
   const out = $("#knowledgeSearchOutput");
   const sources = (data?.sources || [])
-    .map(
-      (s) =>
-        `<li><strong>[${escapeHtml(s.source_id || String(s.rank))}] ${escapeHtml(s.document_title || s.chunk_id)}</strong>${sourceLocation(s) ? ` · ${escapeHtml(sourceLocation(s))}` : ""} — ${escapeHtml(s.excerpt || s.preview || "")}</li>`
-    )
+    .map((s) => {
+      const neighbors = s.section_context;
+      const surrounding = neighbors ? `<details class="search-raw-details"><summary>Контекст раздела или страницы</summary>
+        ${neighbors.before ? `<p><strong>До фрагмента</strong><br>${escapeHtml(neighbors.before)}</p>` : ""}
+        ${neighbors.after ? `<p><strong>После фрагмента</strong><br>${escapeHtml(neighbors.after)}</p>` : ""}
+      </details>` : "";
+      return `<li><strong>[${escapeHtml(s.source_id || String(s.rank))}] ${escapeHtml(s.document_title || s.chunk_id)}</strong>${sourceLocation(s) ? ` · ${escapeHtml(sourceLocation(s))}` : ""} — ${escapeHtml(s.excerpt || s.preview || "")}${surrounding}</li>`;
+    })
     .join("");
   const hits = data?.search?.results || [];
   const rawBlock =
     hits.length > 0
       ? `<details class="search-raw-details"${data.llm_status === "failed" || data.llm_status === "timeout" ? " open" : ""}><summary>Найденные фрагменты (${hits.length})</summary>${hits.map(renderSearchHit).join("")}</details>`
       : "";
+  const caption = data.llm_status === "clarification_needed" ? "Нужно уточнение" :
+    data.table_result && !sources ? "Расчёт по исходной таблице" :
+    data.llm_status === "failed" || data.llm_status === "timeout" ? "Найденные источники" : "Ответ по источникам";
   out.innerHTML =
-    `<p class="result-meta">${data.llm_status === "failed" || data.llm_status === "timeout" ? "Результаты поиска без ответа LLM" : "Ответ LLM на основе поиска"}</p>` +
+    `<p class="result-meta">${caption}</p>` +
     ([data.model, formatDuration(data.duration_seconds)].some(Boolean)
       ? `<p class="result-meta">${escapeHtml([data.model, formatDuration(data.duration_seconds)].filter(Boolean).join(" · "))}</p>`
       : "") +
     (data.result_warning ? `<p class="result-warning" role="status">${escapeHtml(data.result_warning)}</p>` : "") +
+    ((data.pipeline?.warnings || []).map(warning => `<p class="result-warning" role="status">${escapeHtml(warning)}</p>`).join("")) +
+    (data.pipeline?.search_query && data.pipeline.search_query !== data.query && data.search
+      ? `<p class="result-meta">Поисковый запрос: ${escapeHtml(data.pipeline.search_query)}</p>` : "") +
     (q().renderLlmProcess?.(data) || "") +
-    `<article class="ai-narrative">${escapeHtml(data.answer || "")}</article>` +
+    (data.answer ? `<article class="ai-narrative">${escapeHtml(data.answer)}</article>` : "") +
+    renderTableEvidence(data.table_result) +
     (sources ? `<ul class="insights-list">${sources}</ul>` : "") +
     rawBlock;
 }

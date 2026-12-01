@@ -80,3 +80,54 @@ def test_ai_health_with_token(api_client, auth_headers):
     data = body["data"]
     assert "backend" in data
     assert "sql_model" in data
+
+
+def test_compare_filters_kpis_and_constant_correlation(api_client, auth_headers, tmp_path, monkeypatch):
+    from core.config import settings
+
+    monkeypatch.setattr(settings, "UPLOAD_DIR", str(tmp_path))
+    samples = b"date,region,sales,fixed\n2026-01-05,A,10,1\n2026-01-05,B,100,1\n2026-02-05,A,20,1\n2026-02-05,B,200,1\n"
+    upload = api_client.post("/api/v1/datasets/upload", files={"file": ("metrics.csv", samples)}, headers=auth_headers)
+    assert upload.status_code == 200
+    dataset_id = upload.json()["data"]["id"]
+    filters = [{"column": "region", "op": "eq", "value": "A"}]
+    comparison = api_client.post(f"/api/v1/analysis/compare/{dataset_id}", headers=auth_headers, json={
+        "date_col": "date",
+        "period_a": {"from": "2026-01-01", "to": "2026-01-31"},
+        "period_b": {"from": "2026-02-01", "to": "2026-02-28"},
+        "metrics": ["sales"], "filters": filters,
+    })
+    assert comparison.status_code == 200
+    result = comparison.json()["data"]
+    assert [result["source_rows"], result["filtered_rows"]] == [4, 2]
+    metric = result["metrics"][0]
+    assert [metric["period_a"]["sum"], metric["period_b"]["sum"]] == [10, 20]
+
+    kpis = api_client.post(f"/api/v1/analysis/kpis/{dataset_id}", headers=auth_headers, json={
+        "definitions": {"total": {"column": "sales", "agg": "sum"}, "avg": {"column": "sales", "agg": "mean"}},
+        "filters": filters,
+    })
+    assert kpis.status_code == 200
+    assert {name: item["value"] for name, item in kpis.json()["data"]["kpis"].items()} == {"total": 30, "avg": 15}
+
+    correlation = api_client.post(f"/api/v1/analysis/correlations/{dataset_id}", headers=auth_headers, json={})
+    assert correlation.status_code == 200
+    assert correlation.json()["data"]["matrix"]["sales"]["fixed"] is None
+
+
+def test_debug_requires_auth_and_demo_is_local(monkeypatch):
+    from fastapi.testclient import TestClient
+    from core.config import Environment, settings
+    from main import app
+
+    monkeypatch.setattr(settings, "DEBUG", True)
+    monkeypatch.setattr(settings, "LOCAL_DEMO_MODE", False)
+    local = TestClient(app, client=("127.0.0.1", 1234))
+    url = "/api/v1/analysis/ai/models"
+    assert local.get(url).status_code == 401
+    monkeypatch.setattr(settings, "LOCAL_DEMO_MODE", True)
+    monkeypatch.setattr(settings, "ENVIRONMENT", Environment.DEVELOPMENT)
+    assert local.get(url).status_code == 200
+    assert local.get(url, headers={"Authorization": "Bearer invalid"}).status_code == 401
+    remote = TestClient(app, client=("192.0.2.1", 1234))
+    assert remote.get(url, headers={"X-Forwarded-For": "127.0.0.1"}).status_code == 401

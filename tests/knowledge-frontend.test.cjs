@@ -63,3 +63,19 @@ test('duplicate submission is blocked while a model job is running', async () =>
   await first;
   assert.equal(env.button.disabled, false);
 });
+
+test('knowledge answer shows calculated rows and section evidence separately', async () => {
+  const env = await environment(async () => ({ data: {
+    answer: 'Звонки: 12 [T1]. Срок указан в регламенте [K1].', llm_status: 'completed',
+    table_result: { source_id: 'T1', title: 'Журнал <звонков>', columns: ['Звонки'], rows: [{ Звонки: 12 }],
+      source_rows: 90, filtered_rows: 12, total_rows: 1,
+      plan: { period: { column: 'Дата', start: '2026-10-01', end: '2026-10-31' } } },
+    sources: [{ source_id: 'K1', document_title: 'Регламент', section_context: { after: 'До <24 часов>' } }],
+  } }));
+  await env.submit();
+  assert.match(env.out.innerHTML, /Журнал &lt;звонков&gt;/);
+  assert.match(env.out.innerHTML, /2026-10-01 — 2026-10-31 включительно/);
+  assert.match(env.out.innerHTML, /<td>12<\/td>/);
+  assert.match(env.out.innerHTML, /Контекст раздела или страницы/);
+  assert.match(env.out.innerHTML, /До &lt;24 часов&gt;/);
+});

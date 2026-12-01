@@ -12,7 +12,10 @@ class Settings(BaseSettings):
     # Application
     APP_NAME: str = "Data Analytics System"
     ENVIRONMENT: Environment = Environment.DEVELOPMENT
-    DEBUG: bool = True
+    DEBUG: bool = False
+    LOCAL_DEMO_MODE: bool = False
+    UVICORN_HOST: str = "127.0.0.1"
+    UVICORN_PORT: int = 8001
     SECRET_KEY: str
     
     # Database
@@ -88,6 +91,7 @@ class Settings(BaseSettings):
     KNOWLEDGE_DIR: str = "./knowledge"
     USER_DATA_DIR: str = "./data"
     MAX_UPLOAD_SIZE: int = 104857600  # 100MB
+    JOIN_MAX_ROWS: int = 1_000_000
     DATAFRAME_CACHE_TTL: int = 600  # секунд
     DATAFRAME_CACHE_MAX_MB: int = 256  # суммарный бюджет DataFrame; 0 отключает кэш
 

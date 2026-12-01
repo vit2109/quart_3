@@ -1,6 +1,7 @@
 """REST-эндпоинты для управления наборами данных."""
 
-from typing import List, Optional
+from json import dumps
+from typing import List, Optional, Literal
 
 from fastapi import APIRouter, File, Form, HTTPException, UploadFile
 from pydantic import BaseModel, Field
@@ -203,6 +204,15 @@ async def get_dataset_profile(
         raise HTTPException(status_code=400, detail=str(e)) from e
 
 
+class SavedAnalysisRequest(BaseModel):
+    method: Literal["explore", "statistics", "correlations", "anomalies", "forecast", "kpis", "compare", "timeseries", "pareto"]
+    query: dict[str, str] = Field(default_factory=dict)
+    body: dict | None = None
+    columns: dict[str, str]
+    content_hash: str | None = None
+    sheet: str | None = None
+
+
 class SavedViewPayload(BaseModel):
     """Сохранённое представление: фильтры, группировка, режим."""
 
@@ -225,6 +235,29 @@ class SavedViewPayload(BaseModel):
     sort_by: Optional[str] = None
     sort_dir: str = "asc"
     limit: int = 200
+    analysis: SavedAnalysisRequest | None = None
+    snapshot: dict | None = None
+
+
+def _saved_view_data(body: SavedViewPayload, dataset: dict) -> dict:
+    data = body.model_dump(exclude={"analysis", "snapshot"})
+    if body.analysis is not None:
+        if body.analysis.content_hash is not None and (
+            body.analysis.content_hash != dataset.get("content_hash")
+            or body.analysis.sheet != dataset.get("selected_sheet")
+        ):
+            raise HTTPException(status_code=409, detail="Набор изменился. Повторите расчёт перед сохранением.")
+        data["analysis"] = body.analysis.model_dump()
+        if body.snapshot is not None:
+            if len(dumps(body.snapshot, ensure_ascii=False).encode("utf-8")) > 2_000_000:
+                raise HTTPException(status_code=413, detail="Результат анализа слишком велик для сохранения")
+            data["snapshot"] = body.snapshot
+        data["source"] = {
+            "filename": dataset.get("filename"),
+            "sheet": dataset.get("selected_sheet"),
+            "content_hash": dataset.get("content_hash"),
+        }
+    return data
 
 
 @router.get("/{dataset_id}/views")
@@ -256,7 +289,7 @@ async def create_saved_view(dataset_id: int, body: SavedViewPayload, _user: Anal
     from infrastructure.storage import views_store
 
     try:
-        record = views_store.save_view(dataset_id, body.model_dump())
+        record = views_store.save_view(dataset_id, _saved_view_data(body, item))
     except ValueError as e:
         raise HTTPException(status_code=404, detail=str(e)) from e
     return {"status": "success", "data": record}
@@ -266,8 +299,11 @@ async def create_saved_view(dataset_id: int, body: SavedViewPayload, _user: Anal
 async def update_saved_view(dataset_id: int, view_id: int, body: SavedViewPayload, _user: AnalystDep):
     from infrastructure.storage import views_store
 
+    item = dataset_store.get_dataset(dataset_id)
+    if not item:
+        raise HTTPException(status_code=404, detail="Dataset not found")
     try:
-        record = views_store.save_view(dataset_id, body.model_dump(), view_id=view_id)
+        record = views_store.save_view(dataset_id, _saved_view_data(body, item), view_id=view_id)
     except ValueError as e:
         raise HTTPException(status_code=404, detail=str(e)) from e
     return {"status": "success", "data": record}

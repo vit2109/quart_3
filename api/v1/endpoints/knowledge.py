@@ -12,10 +12,12 @@ from api.deps import AdminDep, AnalystDep, ViewerDep
 from application.use_cases.knowledge.knowledge_service import KnowledgeService
 from core.config import settings
 from core.exceptions import AppException, DuplicateError
+from domain.entities.user import UserRole
 
 logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/knowledge", tags=["knowledge"])
+TABLE_ROLES = {UserRole.ADMIN, UserRole.ANALYST}
 
 
 class SearchRequest(BaseModel):
@@ -26,7 +28,7 @@ class SearchRequest(BaseModel):
     collection: str = "quart_knowledge"
     with_llm: bool = Field(
         default=False,
-        description="После поиска обработать найденные фрагменты через LLM",
+        description="Разобрать вопрос, найти источники и сформировать ответ через LLM",
     )
     background: bool = False
     model_path: Optional[str] = None
@@ -349,10 +351,13 @@ async def search_knowledge(body: SearchRequest, _user: ViewerDep):
     """Поиск по базе знаний; при with_llm=true — ответ через офлайн LLM (RAG)."""
     try:
         if body.with_llm:
+            table_access = {"allow_tables": True} if getattr(_user, "role", None) in TABLE_ROLES else {}
             if body.background:
                 from application.use_cases.jobs.job_service import JobService
 
-                run = await JobService().submit("knowledge_ask", body.model_dump(exclude={"background", "with_llm"}))
+                run = await JobService().submit("knowledge_ask", {
+                    **body.model_dump(exclude={"background", "with_llm"}), **table_access,
+                })
                 return {"status": "success", "data": {"job_id": run["id"],
                         "llm_timeout": max(1, int(settings.LLM_TIMEOUT or 900))}}
             data = await _svc().ask(
@@ -362,6 +367,7 @@ async def search_knowledge(body: SearchRequest, _user: ViewerDep):
                 document_id=body.document_id,
                 collection=body.collection,
                 model_path=body.model_path,
+                **table_access,
             )
         else:
             data = await _svc().search(
@@ -385,6 +391,8 @@ async def knowledge_search_job(run_id: str, _user: ViewerDep):
     run = await JobService().get_run(run_id)
     if not run or run.get("job_type") != "knowledge_ask":
         raise HTTPException(status_code=404, detail="Search job not found")
+    if (run.get("payload") or {}).get("allow_tables") and getattr(_user, "role", None) not in TABLE_ROLES:
+        raise HTTPException(status_code=403, detail="Результат расчёта доступен аналитику")
     return {"status": "success", "data": run}
 
 
@@ -399,6 +407,7 @@ async def ask_knowledge(body: AskRequest, _user: ViewerDep):
             document_id=body.document_id,
             collection=body.collection,
             model_path=body.model_path,
+            allow_tables=getattr(_user, "role", None) in TABLE_ROLES,
         )
     except AppException:
         raise

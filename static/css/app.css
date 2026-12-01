@@ -517,6 +517,8 @@ textarea { resize: vertical; min-height: 84px; }
 .analysis-task-label { font-size: 1.05rem; font-weight: 600; margin: 0 0 1rem; }
 .analysis-result-toolbar { display: flex; flex-wrap: wrap; gap: 0.75rem; align-items: center; justify-content: space-between; margin-top: 1rem; }
 .analysis-result-toolbar p { margin: 0; }
+.compare-values { display: grid; gap: 0.3rem; margin-top: 0.4rem; }
+.compare-values > div { display: flex; gap: 0.65rem; justify-content: space-between; }
 button:disabled { cursor: default; }
 button:focus-visible, summary:focus-visible { outline: 2px solid var(--accent); outline-offset: 3px; }
 

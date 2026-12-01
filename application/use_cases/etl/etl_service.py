@@ -40,8 +40,9 @@ class ETLService:
 
     def _apply_pipeline(
         self, df: pl.DataFrame, config: Dict[str, Any], *, row_id: Optional[str] = None,
-    ) -> tuple[pl.DataFrame, List[str]]:
+    ) -> tuple[pl.DataFrame, List[str], List[str]]:
         steps: List[str] = []
+        skipped_outlier_columns: List[str] = []
         if config.get("clean_missing", True):
             strategy = (config.get("missing_strategy") or "drop").lower()
             if strategy not in MISSING_STRATEGIES:
@@ -61,10 +62,10 @@ class ETLService:
         if config.get("remove_outliers", False):
             numeric_cols = [c for c in df.columns if c != row_id and df[c].dtype in NUMERIC_DTYPES_SET]
             if numeric_cols:
-                df = DataCleaner.remove_outliers(df, numeric_cols)
+                df = DataCleaner.remove_outliers(df, numeric_cols, skipped_columns=skipped_outlier_columns)
                 steps.append("remove_outliers")
 
-        return df, steps
+        return df, steps, skipped_outlier_columns
 
     def _process_blocking(
         self, dataset_id: int, config: Dict[str, Any]
@@ -78,7 +79,7 @@ class ETLService:
 
         df = read_dataframe(path)
         rows_before = df.height
-        df, steps = self._apply_pipeline(df, config)
+        df, steps, skipped_outlier_columns = self._apply_pipeline(df, config)
 
         if df.height == 0:
             raise ValidationError("После очистки не осталось строк")
@@ -101,6 +102,7 @@ class ETLService:
                 "source_dataset_ids": [dataset_id],
                 "source_name": item.get("name"),
                 "steps": steps,
+                "outlier_columns_skipped": skipped_outlier_columns,
                 "missing_strategy": config.get("missing_strategy", "drop"),
                 "rows_before": rows_before,
                 "rows_after": df.height,
@@ -114,6 +116,7 @@ class ETLService:
             "rows_before": rows_before,
             "rows_after": df.height,
             "steps": steps,
+            "outlier_columns_skipped": skipped_outlier_columns,
             "missing_strategy": config.get("missing_strategy", "drop"),
         }
 
@@ -132,7 +135,7 @@ class ETLService:
         while row_id in before.columns:
             row_id += "_"
         tracked = before.with_row_index(row_id)
-        after, steps = self._apply_pipeline(tracked, config, row_id=row_id)
+        after, steps, skipped_outlier_columns = self._apply_pipeline(tracked, config, row_id=row_id)
         changes = DataCleaner.sample_cell_diffs(tracked, after, row_id=row_id)
         removed = tracked.filter(~pl.col(row_id).is_in(after[row_id].implode())).head(5)
         return {
@@ -141,6 +144,7 @@ class ETLService:
             "rows_after": after.height,
             "rows_removed": max(0, before.height - after.height),
             "steps": steps,
+            "outlier_columns_skipped": skipped_outlier_columns,
             "missing_strategy": config.get("missing_strategy", "drop"),
             "sample_removed_rows": [
                 {"row": int(row.pop(row_id)) + 1, "values": {k: _to_py(v) for k, v in row.items()}}

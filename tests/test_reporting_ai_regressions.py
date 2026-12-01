@@ -359,3 +359,16 @@ async def test_unified_background_job_keeps_the_same_selection(monkeypatch):
     assert ask.call_args.kwargs["document_ids"] == ["d1", "d2"]
     assert ask.call_args.kwargs["model_path"] == "chosen.gguf"
     assert ask.call_args.kwargs["save_report"] is True
+
+def test_report_charts_follow_metric_ranking_and_pie_has_remainder():
+    frame = pl.DataFrame({"group": ["A"] * 4 + ["B"] * 3 + ["C"] * 2 + ["D"], "amount": [1] * 9 + [1000]})
+    service = ReportService()
+    ranked = service._grouped_aggregates(frame, ["group"], ["amount"], 3, "amount")
+    charts = service._build_charts(
+        df=frame, group_by=["group"], metrics=["amount"], chart_types=["bar", "pie"],
+        chart_metric="amount", top_n=3, grouped_rows=ranked["chart_rows"],
+        chart_remainder=ranked["chart_remainder"], pie_supported=ranked["pie_supported"],
+    )
+    assert charts[0]["labels"] == ["D", "A", "B"]
+    assert charts[1]["labels"] == ["D", "A", "B", "Другие группы"]
+    assert sum(charts[1]["datasets"][0]["data"]) == 1009

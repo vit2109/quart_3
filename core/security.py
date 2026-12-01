@@ -1,11 +1,12 @@
 from datetime import datetime, timedelta, timezone
+from ipaddress import ip_address
 from typing import Optional, Dict, Any, Callable
 import bcrypt
 from jose import JWTError, jwt
-from fastapi import Depends
+from fastapi import Depends, Request
 from fastapi.security import OAuth2PasswordBearer
 
-from .config import settings
+from .config import Environment, settings
 from .exceptions import AuthenticationError, AuthorizationError
 from domain.entities.user import User, UserRole
 
@@ -68,11 +69,14 @@ class SecurityService:
             return {}
 
 
-async def get_current_user(token: Optional[str] = Depends(oauth2_scheme)) -> User:
-    # В DEBUG без токена / с demo-токеном даём доступ аналитика,
-    # чтобы UI работал до полноценной авторизации.
+async def get_current_user(request: Request, token: Optional[str] = Depends(oauth2_scheme)) -> User:
     if not token or token == "demo-token":
-        if settings.DEBUG:
+        local_demo = settings.LOCAL_DEMO_MODE and settings.ENVIRONMENT == Environment.DEVELOPMENT
+        try:
+            loopback = request.client is not None and ip_address(request.client.host).is_loopback
+        except ValueError:
+            loopback = False
+        if local_demo and loopback:
             return User(
                 email="dev@example.com",
                 username="dev",
@@ -83,13 +87,6 @@ async def get_current_user(token: Optional[str] = Depends(oauth2_scheme)) -> Use
 
     payload = SecurityService.decode_token(token)
     if not payload or payload.get("type") == "refresh":
-        if settings.DEBUG:
-            return User(
-                email="dev@example.com",
-                username="dev",
-                hashed_password="",
-                role=UserRole.ANALYST,
-            )
         raise AuthenticationError("Invalid or expired access token")
 
     email = payload.get("sub")

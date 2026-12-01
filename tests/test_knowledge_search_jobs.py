@@ -1,10 +1,12 @@
 from unittest.mock import AsyncMock
+from types import SimpleNamespace
 
 import pytest
 from fastapi import HTTPException
 
 from api.v1.endpoints.knowledge import SearchRequest, knowledge_search_job, search_knowledge
 from application.use_cases.jobs.job_service import JobService, _handle_knowledge_ask, register_default_handlers
+from domain.entities.user import UserRole
 
 
 @pytest.mark.asyncio
@@ -43,3 +45,22 @@ async def test_search_status_does_not_expose_other_job_types(monkeypatch):
     run = {"job_type": "knowledge_ask", "status": "completed", "result": {"answer": "Ответ"}}
     monkeypatch.setattr(JobService, "get_run", AsyncMock(return_value=run))
     assert (await knowledge_search_job("job-1", None))["data"] == run
+
+
+@pytest.mark.asyncio
+async def test_original_table_access_uses_role_for_background_submit_and_result(monkeypatch):
+    submit = AsyncMock(return_value={"id": "job-1"})
+    monkeypatch.setattr(JobService, "submit", submit)
+    viewer = SimpleNamespace(role=UserRole.VIEWER)
+    analyst = SimpleNamespace(role=UserRole.ANALYST)
+    body = SearchRequest(query="Звонки за месяц", with_llm=True, background=True)
+    await search_knowledge(body, viewer)
+    assert "allow_tables" not in submit.await_args.args[1]
+    await search_knowledge(body, analyst)
+    assert submit.await_args.args[1]["allow_tables"] is True
+    run = {"job_type": "knowledge_ask", "payload": {"allow_tables": True}, "result": {"table_result": {}}}
+    monkeypatch.setattr(JobService, "get_run", AsyncMock(return_value=run))
+    with pytest.raises(HTTPException) as error:
+        await knowledge_search_job("job-1", viewer)
+    assert error.value.status_code == 403
+    assert (await knowledge_search_job("job-1", analyst))["data"] == run

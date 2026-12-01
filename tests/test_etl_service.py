@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import pytest
+import polars as pl
 
 from application.use_cases.etl.etl_service import ETLService
 from core.config import settings
@@ -73,3 +74,14 @@ async def test_preview_and_process_deduplicate_after_normalization(tmp_path, mon
     frame = read_dataframe(dataset_store.get_dataset_path(result["new_dataset"]["id"]))
     assert frame.columns == ["__quart_row_id", "name", "value"]
     assert frame["name"].to_list() == ["a", "b"]
+
+
+@pytest.mark.asyncio
+async def test_preview_preserves_rows_and_reports_empty_numeric_column(dataset_id, monkeypatch):
+    import application.use_cases.etl.etl_service as module
+
+    frame = pl.DataFrame({"id": [1, 2], "empty": pl.Series([None, None], dtype=pl.Int64)})
+    monkeypatch.setattr(module, "read_dataframe", lambda _: frame)
+    preview = await ETLService().preview(dataset_id, {"clean_missing": False, "remove_outliers": True})
+    assert preview["rows_after"] == 2
+    assert preview["outlier_columns_skipped"] == ["empty"]

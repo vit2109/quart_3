@@ -204,10 +204,13 @@ if __name__ == "__main__":
             "Data dirs are excluded when reload is enabled."
         )
     frozen = bool(getattr(sys, "frozen", False))
+    if settings.LOCAL_DEMO_MODE and settings.UVICORN_HOST not in {"127.0.0.1", "::1", "localhost"}:
+        raise SystemExit("LOCAL_DEMO_MODE requires a loopback UVICORN_HOST")
     uvicorn.run(
         app if frozen else "main:app",
-        host="0.0.0.0",
-        port=8001,
+        host=settings.UVICORN_HOST,
+        port=settings.UVICORN_PORT,
+        proxy_headers=False,
         reload=use_reload and not frozen,
         reload_excludes=_RELOAD_EXCLUDES if use_reload and not frozen else None,
     )

@@ -186,7 +186,8 @@ class ReportService:
         )
 
         # Группировка + агрегация + топ
-        grouped = self._grouped_aggregates(df, group_by, metrics, top_n)
+        metric_for_charts = chart_metric if chart_metric in metrics else (metrics[0] if metrics else None)
+        grouped = self._grouped_aggregates(df, group_by, metrics, top_n, metric_for_charts)
         if grouped["table"]:
             tables.append(grouped["table"])
             insights.extend(grouped.get("insights") or [])
@@ -242,7 +243,8 @@ class ReportService:
                 )
 
         # Графики
-        metric_for_charts = chart_metric if chart_metric in metrics else (metrics[0] if metrics else None)
+        if any(kind in ("pie", "doughnut") for kind in chart_types) and not grouped["pie_supported"]:
+            insights.append("Круговая диаграмма пропущена: доли требуют неотрицательных значений и положительного итога.")
         charts = self._build_charts(
             df=df,
             group_by=group_by,
@@ -250,7 +252,9 @@ class ReportService:
             chart_types=chart_types,
             chart_metric=metric_for_charts,
             top_n=top_n,
-            grouped_rows=grouped.get("rows") or [],
+            grouped_rows=grouped["chart_rows"],
+            chart_remainder=grouped["chart_remainder"],
+            pie_supported=grouped["pie_supported"],
         )
 
         if insights:
@@ -325,6 +329,7 @@ class ReportService:
         group_by: List[str],
         metrics: List[str],
         top_n: int,
+        chart_metric: Optional[str] = None,
     ) -> Dict[str, Any]:
         aggs: List[pl.Expr] = [pl.len().alias("count")]
         for m in metrics:
@@ -368,6 +373,8 @@ class ReportService:
 
         top_tables: List[Dict[str, Any]] = []
         insights: List[str] = []
+        chart_key = f"{chart_metric}__sum" if chart_metric else "count"
+        chart_ranking = grouped
 
         # Концентрация
         if rows and group_by:
@@ -384,7 +391,10 @@ class ReportService:
 
         for m in metrics if group_by else []:
             sort_key = f"{m}__sum"
-            ranked = grouped.sort([sort_key, *group_by], descending=[True, *([False] * len(group_by))], nulls_last=True).head(top_n).to_dicts()
+            ranking = grouped.sort([sort_key, *group_by], descending=[True, *([False] * len(group_by))], nulls_last=True)
+            if m == chart_metric:
+                chart_ranking = ranking
+            ranked = ranking.head(top_n).to_dicts()
             top_rows = []
             for r in ranked:
                 item = {k: _to_py(r.get(k)) for k in group_by}
@@ -406,11 +416,17 @@ class ReportService:
                     f"Топ по сумме «{m}»: «{glabel}» = {_to_py(leader.get(f'{m}__sum'))}."
                 )
 
+        chart_values = chart_ranking[chart_key]
+        minimum = chart_values.min()
+        remainder = chart_values.slice(top_n).sum()
         return {
             "table": table,
             "rows": rows,
             "top_tables": top_tables,
             "insights": insights,
+            "chart_rows": chart_ranking.head(top_n).to_dicts(),
+            "chart_remainder": remainder,
+            "pie_supported": minimum is not None and minimum >= 0 and (chart_values.sum() or 0) > 0,
         }
 
     def _hidden_patterns(
@@ -546,6 +562,8 @@ class ReportService:
         chart_metric: Optional[str],
         top_n: int,
         grouped_rows: List[Dict[str, Any]],
+        chart_remainder: Optional[float],
+        pie_supported: bool,
     ) -> List[Dict[str, Any]]:
         charts: List[Dict[str, Any]] = []
         gcol = group_by[0] if group_by else None
@@ -558,7 +576,7 @@ class ReportService:
             key = f"{metric}__sum" if metric else "count"
             source = grouped_rows[:top_n]
             for r in source:
-                labels.append(str(r.get(gcol, "")))
+                labels.append(" / ".join("—" if r.get(col) is None else str(r[col]) for col in group_by))
                 try:
                     values.append(float(r.get(key) or 0))
                 except (TypeError, ValueError):
@@ -567,6 +585,9 @@ class ReportService:
         for ctype in chart_types:
             if ctype in {"bar", "horizontal_bar", "line", "pie", "doughnut", "radar"}:
                 if not labels:
+                    continue
+                is_pie = ctype in {"pie", "doughnut"}
+                if is_pie and not pie_supported:
                     continue
                 chart_js_type = {
                     "bar": "bar",
@@ -580,17 +601,17 @@ class ReportService:
                 charts.append(
                     {
                         "id": f"{ctype}_{gcol or 'group'}",
-                        "title": f"{ctype.replace('_', ' ').title()}: {dataset_label} по «{gcol}»",
+                        "title": f"{ctype.replace('_', ' ').title()}: {dataset_label} по «{', '.join(group_by)}»",
                         "type": chart_js_type,
                         "index_axis": "y" if ctype == "horizontal_bar" else "x",
-                        "labels": labels,
+                        "labels": [*labels, "Другие группы"] if is_pie and chart_remainder else labels,
                         "datasets": [
                             {
                                 "label": dataset_label,
-                                "data": values,
+                                "data": [*values, float(chart_remainder)] if is_pie and chart_remainder else values,
                             }
                         ],
-                        "source_columns": [gcol, metric or "count"],
+                        "source_columns": [*group_by, metric or "count"],
                     }
                 )
 

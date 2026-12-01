@@ -73,7 +73,7 @@ def plan_context(context: dict, question: str, system: str, *, count_tokens: Cal
     for source in sources:
         definition = source.pop("definition_span", None)
         for key in list(source):
-            if key not in {"source_id", "document_id", "document_title", "page_number", "text", "section_title"}:
+            if key not in {"source_id", "document_id", "document_title", "page_number", "text", "section_title", "section_context"}:
                 source.pop(key)
         if definition:
             start, end = definition["start"], definition["end"]
@@ -82,6 +82,7 @@ def plan_context(context: dict, question: str, system: str, *, count_tokens: Cal
             focused_sources.add(id(source))
     originals = {id(source): source.get("text", "") for source in sources}
     table = work.get("table_result") or {}
+    knowledge_table = work.get("knowledge_table") or {}
     for key in ("question", "selection", "source_snapshot", "explanation", "plan", "result_warning"):
         table.pop(key, None)
 
@@ -109,10 +110,17 @@ def plan_context(context: dict, question: str, system: str, *, count_tokens: Cal
         if table:
             table["context_rows"] = len(table.get("rows") or [])
             table["context_rows_truncated"] = table["context_rows"] < table.get("total_rows", 0)
+        if knowledge_table:
+            knowledge_table["context_rows"] = len(knowledge_table.get("rows") or [])
         messages = context_messages(work, question, system)
         return messages, count_tokens(messages)
 
     def reduce_context() -> bool:
+        knowledge_rows = knowledge_table.get("rows") or []
+        if len(knowledge_rows) > 1:
+            knowledge_rows.pop()
+            mark("knowledge_table.rows")
+            return True
         for key, items in (("sample_rows", work.get("sample_rows")),
                            ("overview.columns", (work.get("overview") or {}).get("columns")),
                            ("top_correlations", work.get("top_correlations")),
@@ -139,6 +147,17 @@ def plan_context(context: dict, question: str, system: str, *, count_tokens: Cal
         if isinstance(columns, list) and len(columns) > 1 and relevance(columns[-1].get("name", ""), question) == 0:
             columns.pop()
             mark("schema.columns")
+            return True
+        for source in reversed(sources):
+            neighbors = source.get("section_context") or {}
+            if neighbors and (source is not sources[0] or len(sources) == 1):
+                source.pop("section_context")
+                mark("section_context")
+                return True
+        # Preserve the best contextual section ahead of redundant hits.
+        if len(sources) > 2 and sources[0].get("section_context"):
+            sources.pop()
+            mark("knowledge_sources")
             return True
         # Retain the best source. Exact excerpt offsets remain relative to the
         # retrieved chunk, and the full chunk is retained in the audit record.

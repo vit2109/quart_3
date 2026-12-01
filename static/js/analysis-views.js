@@ -73,6 +73,8 @@
 
     return (
       `<p class="result-meta">Матрица корреляций · метод <strong>${escapeHtml(method)}</strong> · зелёный — положительная связь, красный — отрицательная</p>` +
+      (cols.some((left) => cols.some((right) => matrix[left]?.[right] == null))
+        ? '<p class="result-meta">Прочерк обозначает неопределённую корреляцию: недостаточно наблюдений или значения постоянны.</p>' : '') +
       `<div class="table-scroll"><table class="data-table heatmap-table"><thead><tr><th></th>${head}</tr></thead><tbody>${body}</tbody></table></div>`
     );
   }
@@ -82,6 +84,7 @@
     const pa = data.period_a || {};
     const pb = data.period_b || {};
     const meta =
+      (data.filtered_rows != null ? `<p class="result-meta">После фильтров: <strong>${formatCell(data.filtered_rows)}</strong> из ${formatCell(data.source_rows)} строк</p>` : "") +
       `<p class="result-meta">Период A: <strong>${escapeHtml(pa.from)} — ${escapeHtml(pa.to)}</strong> (${formatCell(pa.row_count)} строк) · ` +
       `Период B: <strong>${escapeHtml(pb.from)} — ${escapeHtml(pb.to)}</strong> (${formatCell(pb.row_count)} строк)</p>`;
 
@@ -96,11 +99,11 @@
         <article class="kpi-card compare-card">
           <h4>${escapeHtml(m.column)}</h4>
           <div class="compare-values">
-            <div><span class="label">A sum</span><strong>${formatCell(m.period_a?.sum)}</strong></div>
-            <div><span class="label">B sum</span><strong>${formatCell(m.period_b?.sum)}</strong></div>
+            <div><span class="label">Сумма за период A</span><strong>${formatCell(m.period_a?.sum)}</strong></div>
+            <div><span class="label">Сумма за период B</span><strong>${formatCell(m.period_b?.sum)}</strong></div>
           </div>
-          <p class="compare-delta ${cls}">Δ sum: ${formatCell(d.sum)} · ${sign}${formatCell(sumPct)}%</p>
-          <p class="meta">mean A/B: ${formatCell(m.period_a?.mean)} / ${formatCell(m.period_b?.mean)}</p>
+          <p class="compare-delta ${cls}">Разница: ${formatCell(d.sum)}${sumPct == null ? "" : ` · ${sign}${formatCell(sumPct)}%`}</p>
+          <p class="meta">Среднее A / B: ${formatCell(m.period_a?.mean)} / ${formatCell(m.period_b?.mean)}</p>
         </article>`;
       })
       .join("");
@@ -108,7 +111,7 @@
     const chartId = "compareChart_" + Date.now();
     const chartBlock =
       metrics.length > 0
-        ? `<div class="chart-card compact"><h3>Сравнение sum по метрикам</h3><canvas id="${chartId}" height="200"></canvas></div>`
+        ? `<div class="chart-card compact"><h3>Сравнение сумм по метрикам</h3><canvas id="${chartId}" height="200"></canvas></div>`
         : "";
 
     setTimeout(() => {
@@ -185,7 +188,8 @@
     const points = data.forecast || [];
     const chartId = "forecastChart_" + Date.now();
     let html =
-      `<p class="result-meta">Прогноз: <strong>${escapeHtml(data.target_col || "")}</strong> · ${escapeHtml(data.method || "baseline_drift")}</p>`;
+      `<p class="result-meta">Прогноз: <strong>${escapeHtml(data.target_col || "")}</strong> · ${escapeHtml(data.method || "baseline_drift")}</p>` +
+      (data.step_unit === "observation" ? '<p class="result-meta">Один шаг — одно наблюдение. Календарный интервал зависит от частоты исходных данных.</p>' : "");
     if (points.length) {
       html += `<div class="chart-card compact"><canvas id="${chartId}" height="200"></canvas></div>`;
       if (renderTableBlock) {

@@ -18,12 +18,13 @@ services:
   app:
     build: .
     ports:
-      - "8000:8000"
+      - "127.0.0.1:8000:8000"
     env_file:
       - .env
     environment:
       DATABASE_URL: postgresql+asyncpg://${DB_USER:-postgres}:${DB_PASSWORD:-postgres}@postgres:5432/${DB_NAME:-analytics_db}
       ENVIRONMENT: ${ENVIRONMENT:-development}
+      LOCAL_DEMO_MODE: "false"
     volumes:
       - ./uploads:/app/uploads
       - ./reports:/app/reports

@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import asyncio
+import math
 from typing import Any, Dict, List, Optional
 
 import polars as pl
@@ -159,23 +160,29 @@ class AnalysisService:
                 "matrix": {},
             }
 
-        work = df.select(numeric_cols).drop_nulls()
+        work = df.select(numeric_cols).filter(
+            pl.all_horizontal(pl.col(numeric_cols).is_finite())
+        )
+        distinct = work.select(pl.all().n_unique()).row(0)
+        variable_cols = [column for column, count in zip(numeric_cols, distinct) if count > 1]
+        work = work.select(variable_cols)
         if method == "spearman":
             work = work.with_columns(
-                [pl.col(c).rank().alias(c) for c in numeric_cols]
+                [pl.col(c).rank().alias(c) for c in variable_cols]
             )
 
-        corr_df = work.corr()
-        matrix: Dict[str, Dict[str, Any]] = {c: {} for c in numeric_cols}
-        for i, row in enumerate(corr_df.to_dicts()):
-            if i >= len(numeric_cols):
-                break
-            row_name = numeric_cols[i]
-            for col in numeric_cols:
-                val = row.get(col)
-                matrix[row_name][col] = (
-                    None if val is None else round(float(val), 6)
-                )
+        matrix: Dict[str, Dict[str, Any]] = {
+            left: dict.fromkeys(numeric_cols) for left in numeric_cols
+        }
+        if len(variable_cols) == 1:
+            column = variable_cols[0]
+            matrix[column][column] = 1.0
+        elif variable_cols:
+            for row_name, row in zip(variable_cols, work.corr().to_dicts()):
+                matrix[row_name].update({
+                    col: round(float(val), 6) if val is not None and math.isfinite(val) else None
+                    for col, val in row.items()
+                })
 
         return {
             "dataset_id": dataset_id,
@@ -196,7 +203,9 @@ class AnalysisService:
         if not numeric_cols:
             raise ValidationError("Select at least one numeric column")
 
-        work = df.select(numeric_cols).drop_nulls()
+        work = df.select(numeric_cols).filter(
+            pl.all_horizontal(pl.col(numeric_cols).is_finite())
+        )
         if work.height == 0:
             return {
                 "dataset_id": dataset_id,
@@ -211,7 +220,7 @@ class AnalysisService:
             series = work[col].cast(pl.Float64)
             mean = series.mean()
             std = series.std()
-            if mean is None or not std:
+            if mean is None or not std or not math.isfinite(std):
                 z_parts.append(pl.lit(0.0).alias(f"z_{col}"))
             else:
                 z_parts.append(
@@ -223,13 +232,13 @@ class AnalysisService:
         scored = scored.with_columns(
             pl.max_horizontal([pl.col(c) for c in z_cols]).alias("score")
         )
-        threshold = scored["score"].quantile(1.0 - contamination) or 0.0
-        anomalies_df = (
-            scored.filter(pl.col("score") >= threshold)
-            .sort("score", descending=True)
-            .head(100)
+        # Equal scores are ordered by source order, and zero scores never qualify.
+        budget = math.ceil(work.height * contamination)
+        ranked = scored.filter(pl.col("score") > 0).sort(
+            "score", descending=True, maintain_order=True
         )
-        anomaly_count = int(scored.filter(pl.col("score") >= threshold).height)
+        anomaly_count = min(budget, ranked.height)
+        anomalies_df = ranked.head(min(100, anomaly_count))
         anomalies = [_stringify_row(r) for r in anomalies_df.to_dicts()]
         return {
             "dataset_id": dataset_id,
@@ -291,18 +300,32 @@ class AnalysisService:
         df = self._load(dataset_id)
         if date_col not in df.columns or target_col not in df.columns:
             raise ValidationError("date_col/target_col not found in dataset")
+        if date_col == target_col or df[target_col].dtype not in NUMERIC_DTYPES:
+            raise ValidationError("Выберите отдельную числовую колонку для прогноза")
+        dates = df[date_col]
+        if dates.dtype == pl.String:
+            try:
+                parsed = dates.str.to_datetime(strict=False)
+            except pl.exceptions.PolarsError as exc:
+                raise ValidationError("Не удалось распознать даты для прогноза") from exc
+            if parsed.null_count() > dates.null_count():
+                raise ValidationError("Колонка даты содержит нераспознанные значения")
+            df = df.with_columns(parsed.alias(date_col))
+        elif dates.dtype not in (pl.Date, pl.Datetime):
+            raise ValidationError("Выберите колонку с датами для прогноза")
 
         work = (
             df.select([date_col, target_col])
             .drop_nulls()
-            .sort(date_col)
+            .filter(pl.col(target_col).is_finite())
+            .sort(date_col, maintain_order=True)
         )
         if work.height < 2:
             raise ValidationError("Not enough rows for forecast")
 
         values = work[target_col].cast(pl.Float64)
         mean = float(values.mean() or 0.0)
-        recent = values.tail(min(7, values.len())).mean() or mean
+        recent = values.tail(min(7, values.len())).mean()
         last = float(values[-1])
         drift = (last - float(values[0])) / max(values.len() - 1, 1)
 
@@ -324,6 +347,7 @@ class AnalysisService:
             "periods": periods,
             "last_date": str(last_date),
             "method": "baseline_drift",
+            "step_unit": "observation",
             "forecast": forecast_rows,
         }
 
@@ -346,11 +370,13 @@ class AnalysisService:
         df, source_rows, n_filters = self._filtered(dataset_id, filters)
         results: Dict[str, Any] = {}
         for name, spec in kpi_definitions.items():
-            if name not in df.columns:
+            spec = spec or {}
+            column = spec.get("column", name)
+            if column not in df.columns:
                 results[name] = {"error": "column not found"}
                 continue
-            agg = (spec or {}).get("agg", "sum")
-            series = df[name]
+            agg = spec.get("agg", "sum")
+            series = df[column]
             if series.dtype not in NUMERIC_DTYPES:
                 results[name] = {"error": "column is not numeric"}
                 continue
@@ -830,6 +856,7 @@ class AnalysisService:
         period_a: Dict[str, str],
         period_b: Dict[str, str],
         metrics: Optional[List[str]] = None,
+        filters: Optional[List[Dict[str, Any]]] = None,
     ) -> Dict[str, Any]:
         return await asyncio.to_thread(
             self._compare_periods_blocking,
@@ -838,6 +865,7 @@ class AnalysisService:
             period_a,
             period_b,
             metrics,
+            filters,
         )
 
     def _compare_periods_blocking(
@@ -847,8 +875,11 @@ class AnalysisService:
         period_a: Dict[str, str],
         period_b: Dict[str, str],
         metrics: Optional[List[str]] = None,
+        filters: Optional[List[Dict[str, Any]]] = None,
     ) -> Dict[str, Any]:
-        df = self._load(dataset_id)
+        df, source_rows, _ = self._filtered(dataset_id, filters)
+        if df.is_empty():
+            raise ValidationError("После фильтрации не осталось строк для сравнения")
         if date_col not in df.columns:
             raise ValidationError(f"Column '{date_col}' not found")
 
@@ -861,6 +892,8 @@ class AnalysisService:
         a_to = _parse_boundary(period_a.get("to") or period_a.get("to_date"), end_of_day=True)
         b_from = _parse_boundary(period_b.get("from") or period_b.get("from_date"))
         b_to = _parse_boundary(period_b.get("to") or period_b.get("to_date"), end_of_day=True)
+        if a_from > a_to or b_from > b_to:
+            raise ValidationError("Дата начала периода должна быть раньше даты окончания или совпадать с ней")
 
         if metrics:
             metric_cols = self._pick_numeric_columns(work, metrics)
@@ -893,6 +926,8 @@ class AnalysisService:
         return {
             "dataset_id": dataset_id,
             "date_col": date_col,
+            "source_rows": source_rows,
+            "filtered_rows": df.height,
             "period_a": {
                 "from": str(a_from.date()) if hasattr(a_from, "date") else str(a_from),
                 "to": str(a_to.date()) if hasattr(a_to, "date") else str(a_to),

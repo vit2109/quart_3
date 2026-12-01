@@ -67,6 +67,19 @@ test('model preparation refreshes the catalogue for local mode without a login',
   assert.deepEqual(requests, ['/api/v1/knowledge/model-setup']);
 });
 
+test('saved analysis uses the active dataset without losing filters and rejects changed types', async () => {
+  const env = await environment('saved-analysis.js');
+  const body = { filters: [{ column: 'region', op: 'eq', value: 'A' }] };
+  const saved = { method: 'compare', query: {}, body, columns: { region: 'String', sales: 'Int64' } };
+  const schema = [{ name: 'region', dtype: 'String' }, { name: 'sales', dtype: 'Int64' }];
+  const replay = env.exports.prepareSavedAnalysis(saved, 12, schema);
+  assert.equal(replay.path, '/analysis/compare/12');
+  assert.deepEqual(replay.options.json, body);
+  assert.throws(() => env.exports.prepareSavedAnalysis(saved, 12, [
+    schema[0], { name: 'sales', dtype: 'String' },
+  ]), /схема набора изменилась.*sales/i);
+});
+
 function deferredFetch() {
   const pending = new Map();
   return {

@@ -8,7 +8,7 @@ from typing import Optional
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from core.config import settings
+from core.config import Environment, settings
 from core.database import Base, engine
 
 logger = logging.getLogger(__name__)
@@ -36,7 +36,7 @@ async def init_database() -> bool:
                 await conn.execute(text("SELECT 1"))
     except Exception as exc:
         database_available = False
-        if settings.DEBUG:
+        if settings.ENVIRONMENT != Environment.PRODUCTION:
             logger.warning(
                 "PostgreSQL unavailable (%s). File stores and job_store remain active.",
                 exc or "connection timeout",
@@ -55,7 +55,7 @@ async def init_database() -> bool:
         return True
     except Exception as exc:
         database_available = False
-        if settings.DEBUG:
+        if settings.ENVIRONMENT != Environment.PRODUCTION:
             logger.warning(
                 "PostgreSQL schema init failed (%s). File stores remain active.",
                 exc,

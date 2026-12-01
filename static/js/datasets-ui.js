@@ -56,6 +56,8 @@ export function showPanel(name) {
   });
   $$(".nav-link").forEach((btn) => {
     btn.classList.toggle("is-active", btn.dataset.panel === name);
+    if (btn.dataset.panel === name) btn.setAttribute("aria-current", "page");
+    else btn.removeAttribute("aria-current");
   });
   $$(".workflow-step").forEach((btn) => {
     btn.classList.toggle("is-active", btn.dataset.panel === name);
@@ -292,7 +294,11 @@ export async function loadDatasetPassport(datasetId) {
 export function renderDatasetPassport(bodyEl, metaEl, profile) {
   if (!profile || !bodyEl) return;
   if (metaEl) {
-    metaEl.textContent = `${formatCell(profile.rows)} строк · ${formatCell(profile.columns_count)} колонок`;
+    metaEl.textContent = [
+      profile.filename,
+      profile.selected_sheet ? `Лист «${profile.selected_sheet}»` : null,
+      `${formatCell(profile.rows)} строк · ${formatCell(profile.columns_count)} колонок`,
+    ].filter(Boolean).join(" · ");
   }
   const insights = (profile.insights || [])
     .map((i) => `<li>${escapeHtml(i)}</li>`)
@@ -339,7 +345,11 @@ export function renderDatasetPassport(bodyEl, metaEl, profile) {
     : `<div class="passport-knowledge"><button type="button" class="btn-sm btn-ghost" data-index-to-knowledge="${profile.dataset_id}">+ Индексировать в базу знаний</button></div>`;
 
   bodyEl.innerHTML =
-    `<div class="passport-stats">
+    `<div class="actions-row">
+      <button type="button" class="btn btn-primary" data-start-summary>Построить сводку</button>
+      <button type="button" class="btn btn-secondary" data-check-quality>Проверить качество</button>
+    </div>
+    <div class="passport-stats">
       <div class="passport-stat"><span>Строк</span><strong>${escapeHtml(formatCell(profile.rows))}</strong></div>
       <div class="passport-stat"><span>Заполненность</span><strong>${escapeHtml(formatCell(Math.round((profile.completeness ?? 1) * 1000) / 10))}%</strong></div>
       <div class="passport-stat"><span>Дубликаты</span><strong>${escapeHtml(formatCell(profile.duplicate_rows))}</strong></div>
@@ -347,7 +357,7 @@ export function renderDatasetPassport(bodyEl, metaEl, profile) {
     lineageHtml +
     knowledgeHtml +
     (insights ? `<ul class="passport-insights">${insights}</ul>` : "") +
-    `<div class="passport-columns">${renderTableBlock("Профиль колонок", ["Колонка", "Тип", "Пропуски", "Уникальных", "Min", "Max"], colRows, { collapsible: true, defaultOpen: false, section: "profile-cols" })}</div>` +
+    `<div class="passport-columns">${renderTableBlock("Профиль колонок", ["Колонка", "Тип", "Пропуски", "Уникальных", "Min", "Max"], colRows, { collapsible: true, defaultOpen: true, section: "profile-cols" })}</div>` +
     renderTableBlock(`Пример данных (${sampleRows.length} строк)`, sampleCols, sampleRows, {
       collapsible: true,
       defaultOpen: true,
@@ -356,6 +366,20 @@ export function renderDatasetPassport(bodyEl, metaEl, profile) {
 
   initPaginatedTables(bodyEl);
 
+  bodyEl.querySelector?.("[data-start-summary]")?.addEventListener("click", () => {
+    showPanel("analysis");
+    const method = $("#analysisMethod");
+    if (method) {
+      method.value = "explore";
+      method.dispatchEvent(new Event("change"));
+    }
+    $("#panel-analysis [data-analysis-stage='1'] [data-analysis-go='2']")?.click();
+  });
+  bodyEl.querySelector?.("[data-check-quality]")?.addEventListener("click", () => {
+    showPanel("etl");
+    $("#checkQuality")?.click();
+    $("#etlOutput")?.scrollIntoView({ block: "nearest" });
+  });
   bodyEl.querySelectorAll("[data-open-knowledge-doc]").forEach((btn) => {
     btn.addEventListener("click", () => {
       showPanel("knowledge");
@@ -569,6 +593,9 @@ export function setupDatasets() {
       $("#fileName").textContent = "Файл не выбран";
       $("#uploadSheetField").hidden = true;
       await loadDatasets();
+      if (created?.id === state.selectedDatasetId) {
+        $("#datasetPassportHeading")?.focus();
+      }
     } catch (err) {
       const dup = err.details?.existing_id;
       if (dup || err.message.includes("identical content") || err.message.includes("Duplicate")) {
@@ -697,17 +724,19 @@ export function setupDatasets() {
       right_sheet: String(fd.get("right_sheet") || "").trim() || null,
     };
     const out = $("#joinOutput");
-    setResultMessage(out, "Preview join…");
+    setResultMessage(out, "Оценка объединения…");
     try {
       const data = await api("/datasets/join/preview", { method: "POST", json: body });
       const p = data?.data || data;
+      const coverage = (matches, total) => total ? `${formatCell(100 * matches / total)}%` : "—";
+      const diagnostics = p.left_matched_rows == null ? "" :
+        `<p class="result-meta">Совпало слева: ${coverage(p.left_matched_rows, p.left_rows)} · справа: ${coverage(p.right_matched_rows, p.right_rows)} · ` +
+        `повторяющихся ключей слева / справа: ${formatCell(p.left_duplicate_keys)} / ${formatCell(p.right_duplicate_keys)} · связь: ${escapeHtml(p.cardinality || "—")}</p>`;
       out.innerHTML =
-        `<p class="result-meta">Join preview: ${escapeHtml(formatCell(p.left_rows))} × ${escapeHtml(formatCell(p.right_rows))} → <strong>${escapeHtml(formatCell(p.joined_rows))}</strong> строк</p>` +
-        renderTableBlock(
-          "Sample",
-          p.sample_columns || [],
-          p.sample_rows || []
-        );
+        `<p class="result-meta">Ожидаемый результат: <strong>${formatCell(p.expected_rows)}</strong> строк</p>` +
+        diagnostics + (p.over_limit
+          ? `<p class="result-error">Превышен лимит ${formatCell(p.row_limit)} строк. Уточните ключи или тип объединения.</p>`
+          : renderTableBlock("Пример результата", p.sample_columns || [], p.sample_rows || []));
     } catch (err) {
       setResultMessage(out, err.message, true);
     }
@@ -750,6 +779,7 @@ export function setupEtl() {
         { Показатель: "Строк до", Значение: result.rows_before },
         { Показатель: "Строк после", Значение: result.rows_after },
         { Показатель: "Шаги", Значение: (result.steps || []).join(", ") },
+        { Показатель: "Пропущены при проверке выбросов", Значение: (result.outlier_columns_skipped || []).join(", ") || "—" },
       ];
       out.innerHTML =
         `<p class="result-meta">Подготовка завершена. Исходный набор сохранён.</p>` +
@@ -808,6 +838,7 @@ export function setupEtl() {
         { Показатель: "Удалено строк", Значение: p.rows_removed },
         { Показатель: "Стратегия пропусков", Значение: p.missing_strategy },
         { Показатель: "Шаги", Значение: (p.steps || []).join(", ") },
+        { Показатель: "Пропущены при проверке выбросов", Значение: (p.outlier_columns_skipped || []).join(", ") || "—" },
       ];
       const changes = (p.sample_changes || []).map((c) => ({
         Строка: c.row,

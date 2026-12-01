@@ -134,7 +134,7 @@
 
         <div class="list-block dataset-passport" id="datasetPassport" hidden>
           <div class="list-head">
-            <h3>Паспорт набора</h3>
+            <h3 id="datasetPassportHeading" tabindex="-1">Паспорт набора</h3>
             <span class="meta" id="passportMeta"></span>
           </div>
           <div id="datasetPassportBody">
@@ -144,7 +144,7 @@
 
         <div class="list-block">
           <div class="list-head">
-            <h3>Join наборов</h3>
+            <h3>Объединение наборов</h3>
           </div>
           <form id="joinForm" class="control-surface stack-form">
             <div class="field-row">
@@ -157,7 +157,7 @@
                 <select name="right_id" id="joinRightId"></select>
               </label>
               <label>
-                <span>Тип join</span>
+                <span>Тип объединения</span>
                 <select name="how">
                   <option value="inner">inner</option>
                   <option value="left">left</option>
@@ -191,12 +191,12 @@
               </label>
             </div>
             <div class="actions-row">
-              <button type="button" class="btn btn-secondary" id="previewJoin">Preview</button>
-              <button type="submit" class="btn btn-primary">Сохранить join</button>
+              <button type="button" class="btn btn-secondary" id="previewJoin">Оценить результат</button>
+              <button type="submit" class="btn btn-primary">Сохранить объединение</button>
             </div>
           </form>
           <div id="joinOutput" class="result-panel compact">
-            <p class="result-placeholder">Укажите два набора и ключи join.</p>
+            <p class="result-placeholder">Укажите два набора и поля ключей.</p>
           </div>
         </div>
 
@@ -354,6 +354,18 @@
             </div>
           </div>
           <div class="actions-row"><button type="button" class="btn btn-primary" data-analysis-go="2">Настроить анализ →</button></div>
+          <details class="control-surface" id="savedAnalysisPanel">
+            <summary>Сохранённые анализы</summary>
+            <div class="field-row">
+              <label><span>Исходный набор</span><select id="savedAnalysisSource"></select></label>
+              <label><span>Настройки анализа</span><select id="savedAnalysisSelect" disabled></select></label>
+            </div>
+            <p class="field-hint" id="savedAnalysisInfo" aria-live="polite"></p>
+            <div class="actions-row">
+              <button type="button" class="btn btn-secondary" id="openSavedAnalysis" disabled>Открыть сохранённый результат</button>
+              <button type="button" class="btn btn-secondary" id="replaySavedAnalysis" disabled>Повторить на активном наборе</button>
+            </div>
+          </details>
           </section>
           <section data-analysis-stage="2" aria-label="Параметры анализа" hidden>
           <p class="analysis-task-label" id="analysisTaskLabel"></p>
@@ -583,7 +595,7 @@
                 </select>
               </label>
               <label>
-                <span>Периоды</span>
+                <span>Число будущих наблюдений</span>
                 <input type="number" name="periods" min="1" max="365" value="30" />
               </label>
             </div>
@@ -697,6 +709,10 @@
           <p class="meta" id="analysisResultContext"></p>
           <button type="button" class="btn btn-secondary" data-analysis-go="2">Изменить параметры</button>
         </div>
+        <form class="field-row" id="saveAnalysisForm" hidden>
+          <label><span>Название анализа</span><input id="saveAnalysisName" maxlength="120" required /></label>
+          <button type="submit" class="btn btn-secondary">Сохранить анализ</button>
+        </form>
         <div class="result-panel" id="analysisOutput" aria-live="polite">
           <p class="result-placeholder">Выберите метод и запустите анализ.</p>
         </div>
@@ -975,7 +991,7 @@
           </article>
 
           <article class="control-surface knowledge-card">
-            <h3>Поиск по документам</h3>
+            <h3>Запрос к базе знаний</h3>
             <form id="knowledgeSearchForm" class="stack-form">
               <label>
                 <span>Запрос</span>
@@ -983,7 +999,7 @@
               </label>
               <div class="field-row">
                 <label>
-                  <span>Искать в документе</span>
+                  <span>Источник запроса</span>
                   <select id="knowledgeSearchDoc"><option value="">Во всей базе знаний</option></select>
                 </label>
                 <label>
@@ -1004,7 +1020,7 @@
                 <span class="toggle-ui"></span>
                 <span class="toggle-copy">
                   <strong>Сформировать ответ по источникам</strong>
-                  <small>Сначала поиск, затем ответ офлайн-модели по найденным фрагментам</small>
+                  <small>Модель разберёт вопрос и подберёт контекст. Для аналитиков доступны расчёты по исходным таблицам.</small>
                 </span>
               </label>
               <label id="knowledgeModelField" hidden>

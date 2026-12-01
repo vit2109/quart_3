@@ -55,6 +55,7 @@ class ComparePeriodsRequest(BaseModel):
     period_a: PeriodRange
     period_b: PeriodRange
     metrics: Optional[List[str]] = None
+    filters: List[FilterSpec] = Field(default_factory=list)
 
 
 class NLQueryRequest(BaseModel):
@@ -382,6 +383,7 @@ async def compare_periods(
             body.period_a.model_dump(by_alias=True),
             body.period_b.model_dump(by_alias=True),
             body.metrics,
+            filters=[f.model_dump() for f in body.filters],
         )
         return {"status": "success", "data": result}
     except AppException:

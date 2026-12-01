@@ -33,6 +33,7 @@ import { selectedColumns } from "./datasets-ui.js";
 import { renderReportTables, loadReports as loadReportsDefault } from "./reports.js";
 import { initHelpModal } from "./help-modal.js";
 import { setupAnalysisWorkflow } from "./analysis-workflow.js";
+import { prepareSavedAnalysis, savedAnalysisRequest, setupSavedAnalysis } from "./saved-analysis.js";
 
 export async function loadAiModels() {
   const select = $("#aiModelSelect");
@@ -474,7 +475,7 @@ export function setupMethodOptions() {
   sync();
 }
 
-export async function runAnalysis(form, { signal } = {}) {
+function buildAnalysisRequest(form, signal) {
   const fd = new FormData(form);
   const datasetId = ensureActiveDataset();
   if (state.columnsLoading || state.columnsDatasetId !== datasetId) {
@@ -558,11 +559,8 @@ export async function runAnalysis(form, { signal } = {}) {
       break;
     }
     case "correlations":
-      path = `/analysis/correlations/${datasetId}`;
-      options.json = {
-        method: String(fd.get("corr_method") || "pearson"),
-        filters,
-      };
+      path = `/analysis/correlations/${datasetId}?` + new URLSearchParams({ method: fd.get("corr_method") || "pearson" });
+      options.json = { filters };
       break;
     case "anomalies":
       if (!columns.length) throw new Error("Выберите хотя бы одну колонку");
@@ -589,7 +587,10 @@ export async function runAnalysis(form, { signal } = {}) {
       if (!aggs.length) throw new Error("Добавьте хотя бы одну KPI-агрегацию (поле + тип)");
       path = `/analysis/kpis/${datasetId}`;
       options.json = {
-        definitions: Object.fromEntries(aggs.map((a) => [a.column, { agg: a.agg }])),
+        definitions: Object.fromEntries(aggs.map((a, index) => [
+          `${index + 1}. ${a.alias || a.column + " · " + a.agg}`,
+          { column: a.column, agg: a.agg },
+        ])),
         filters,
       };
       break;
@@ -609,6 +610,7 @@ export async function runAnalysis(form, { signal } = {}) {
         period_a: { from: String(aFrom), to: String(aTo) },
         period_b: { from: String(bFrom), to: String(bTo) },
         metrics: columns.length ? columns : null,
+        filters,
       };
       break;
     }
@@ -677,6 +679,11 @@ export async function runAnalysis(form, { signal } = {}) {
       throw new Error("Неизвестный метод");
   }
 
+  return { method, path, options };
+}
+
+export async function runAnalysis(form, { signal } = {}) {
+  const { path, options } = buildAnalysisRequest(form, signal);
   return api(path, options);
 }
 
@@ -772,6 +779,7 @@ function setupAnalysisPanel({ loadReports, listHasRows, setupFilterList }) {
   initHelpModal();
   setupAnalysisWorkflow();
   let activeRequest = null;
+  const updateSavable = setupSavedAnalysis(execute, showSnapshot);
   const submit = $("#analysisSubmitBtn");
   const out = $("#analysisOutput");
   const setBusy = (busy) => {
@@ -781,9 +789,46 @@ function setupAnalysisPanel({ loadReports, listHasRows, setupFilterList }) {
     }
     $("#analysisForm")?.setAttribute("aria-busy", String(busy));
   };
+  function showSnapshot(view) {
+    if (activeRequest) return;
+    updateSavable(null, null);
+    document.dispatchEvent(new CustomEvent("quart:analysis-result"));
+    releaseResultResources(out);
+    const data = view.snapshot;
+    let rows = data.rows || data.forecast || data.series || data.anomalies;
+    if (view.analysis?.method === "compare" && Array.isArray(data.metrics)) {
+      rows = data.metrics.map((metric) => ({
+        "Метрика": metric?.column,
+        "Сумма A": metric?.period_a?.sum,
+        "Сумма B": metric?.period_b?.sum,
+        "Разница": metric?.delta?.sum,
+      }));
+    } else if (data.kpis) {
+      rows = Object.entries(data.kpis).map(([name, entry]) => ({
+        "Метрика": name, "Операция": entry?.agg, "Значение": entry?.value ?? entry?.error,
+      }));
+    }
+    const records = Array.isArray(rows) ? rows.filter((row) => row && typeof row === "object") : [];
+    out.innerHTML = records.length
+      ? renderTableBlock("Сохранённые строки", Object.keys(records[0]), records)
+      : "";
+    const details = document.createElement("details");
+    const label = document.createElement("summary");
+    label.textContent = "Все сохранённые данные";
+    const payload = document.createElement("pre");
+    payload.className = "code-block";
+    payload.textContent = pretty(data);
+    details.open = !records.length;
+    details.append(label, payload);
+    out.append(details);
+    initPaginatedTables(out);
+    const context = $("#analysisResultContext");
+    if (context) context.textContent = `Сохранённый результат: ${view.name} · исходный набор #${view.dataset_id}`;
+  }
   document.addEventListener("quart:dataset-changed", () => {
     activeRequest?.abort();
     activeRequest = null;
+    updateSavable(null, null);
     setBusy(false);
     setResultMessage(out, "Выбран другой набор. Настройте и выполните анализ.");
     if ($("#analysisResultContext")) $("#analysisResultContext").textContent = "";
@@ -793,20 +838,35 @@ function setupAnalysisPanel({ loadReports, listHasRows, setupFilterList }) {
     }
   });
 
-  $("#analysisForm").addEventListener("submit", async (e) => {
-    e.preventDefault();
+  async function execute(form, saved = null, savedName = null) {
     if (activeRequest) return;
     const request = new AbortController();
+    let prepared;
+    try {
+      if (saved) {
+        const datasetId = ensureActiveDataset();
+        if (state.columnsLoading || state.columnsDatasetId !== datasetId) {
+          throw new Error("Дождитесь загрузки колонок активного набора");
+        }
+        prepared = prepareSavedAnalysis(saved, datasetId, state.columns, request.signal);
+      } else {
+        prepared = buildAnalysisRequest(form, request.signal);
+      }
+    } catch (error) {
+      toast(error.message, true);
+      return;
+    }
     activeRequest = request;
     const revision = state.datasetRevision;
     const datasetId = state.selectedDatasetId;
     const isCurrent = () => activeRequest === request && revision === state.datasetRevision;
     setBusy(true);
+    updateSavable(null, null);
     document.dispatchEvent(new CustomEvent("quart:analysis-result"));
     setResultMessage(out, "Выполнение…");
     try {
-      const fd = new FormData(e.target);
-      const method = fd.get("method");
+      const { method, path, options } = prepared;
+      const recipe = savedAnalysisRequest(prepared, datasetId);
       if (method === "ai" || method === "nl-query") {
         setResultMessage(
           out,
@@ -815,9 +875,9 @@ function setupAnalysisPanel({ loadReports, listHasRows, setupFilterList }) {
             : "NL-запрос: LLM строит план и выполняет Polars-запрос…"
         );
       }
-      const data = await runAnalysis(e.target, { signal: request.signal });
+      const data = await api(path, options);
       if (!isCurrent()) return;
-      saveFilters("analysis");
+      if (!saved) saveFilters("analysis");
       if (method === "ai" && data?.data?.job_id) {
         const result = await pollAiJob(data.data.job_id, out, { signal: request.signal, isCurrent });
         if (!isCurrent()) return;
@@ -829,7 +889,9 @@ function setupAnalysisPanel({ loadReports, listHasRows, setupFilterList }) {
       }
       if (!isCurrent()) return;
       const context = $("#analysisResultContext");
-      if (context) context.textContent = `Набор #${datasetId} · ${new Date().toLocaleString("ru-RU")}`;
+      if (context) context.textContent = [savedName && `Повтор: ${savedName}`,
+        `Набор #${datasetId}`, new Date().toLocaleString("ru-RU")].filter(Boolean).join(" · ");
+      updateSavable(datasetId, recipe, recipe ? data?.data : null);
       toast("Анализ завершён");
     } catch (err) {
       if (!isCurrent() || request.signal.aborted) return;
@@ -841,6 +903,11 @@ function setupAnalysisPanel({ loadReports, listHasRows, setupFilterList }) {
         setBusy(false);
       }
     }
+  }
+
+  $("#analysisForm").addEventListener("submit", (e) => {
+    e.preventDefault();
+    void execute(e.target);
   });
 
   refreshAiHealth();

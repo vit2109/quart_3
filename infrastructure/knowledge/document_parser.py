@@ -189,11 +189,14 @@ def chunk_text(
     tabular = source_type in {"tabular", "dataset"}
     chunks: List[Dict[str, Any]] = []
     context: Dict[str, Any] = {}
+    section_index = 0
     rows: Dict[str, Any] = {}
     buffer = ""
 
     def emit(body):
         meta = {**(base_metadata or {}), **context, **rows}
+        if not tabular:
+            meta["section_index"] = section_index
         meta.update(
             {
                 "chunk_index": len(chunks),
@@ -226,6 +229,7 @@ def chunk_text(
         )
         if page or heading or uppercase_heading:
             flush()
+            section_index += 1
             if page:
                 context.clear()
                 context["page_number"] = int(page.group(1))

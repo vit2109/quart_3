@@ -108,6 +108,7 @@ class DatasetProfileService:
             "dataset_id": dataset_id,
             "name": item.get("name"),
             "filename": item.get("filename"),
+            "selected_sheet": item.get("selected_sheet"),
             "description": item.get("description"),
             "rows": rows,
             "columns_count": cols_count,

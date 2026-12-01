@@ -52,6 +52,7 @@ def list_views(dataset_id: int) -> List[Dict[str, Any]]:
                     "name": i.get("name"),
                     "pinned": bool(i.get("pinned")),
                     "mode": i.get("mode"),
+                    "has_analysis": i.get("analysis") is not None,
                     "created_at": i.get("created_at"),
                     "updated_at": i.get("updated_at"),
                 }

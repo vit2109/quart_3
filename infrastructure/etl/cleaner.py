@@ -7,6 +7,7 @@ from datetime import datetime
 from typing import Any, List, Optional
 
 import polars as pl
+from core.polars_utils import NUMERIC_DTYPES
 
 
 class DataCleaner:
@@ -24,7 +25,7 @@ class DataCleaner:
         if strategy in {"fill_zero", "zero"}:
             exprs = []
             for col in df.columns:
-                if df[col].dtype in [pl.Float64, pl.Float32, pl.Int64, pl.Int32]:
+                if df[col].dtype in NUMERIC_DTYPES:
                     exprs.append(pl.col(col).fill_null(0).alias(col))
                 else:
                     exprs.append(pl.col(col))
@@ -32,7 +33,7 @@ class DataCleaner:
         if strategy in {"fill_mean", "mean"}:
             exprs = []
             for col in df.columns:
-                if df[col].dtype in [pl.Float64, pl.Float32, pl.Int64, pl.Int32]:
+                if df[col].dtype in NUMERIC_DTYPES:
                     mean_val = df[col].mean()
                     exprs.append(pl.col(col).fill_null(mean_val).alias(col))
                 else:
@@ -41,7 +42,7 @@ class DataCleaner:
         if strategy in {"fill_median", "median"}:
             exprs = []
             for col in df.columns:
-                if df[col].dtype in [pl.Float64, pl.Float32, pl.Int64, pl.Int32]:
+                if df[col].dtype in NUMERIC_DTYPES:
                     med = df[col].median()
                     exprs.append(pl.col(col).fill_null(med).alias(col))
                 else:
@@ -52,7 +53,7 @@ class DataCleaner:
             for col in df.columns:
                 if df[col].dtype == pl.String:
                     exprs.append(pl.col(col).fill_null("Unknown").alias(col))
-                elif df[col].dtype in [pl.Float64, pl.Float32, pl.Int64, pl.Int32]:
+                elif df[col].dtype in NUMERIC_DTYPES:
                     exprs.append(pl.col(col).fill_null(0).alias(col))
                 elif df[col].dtype == pl.Boolean:
                     exprs.append(pl.col(col).fill_null(False).alias(col))
@@ -95,15 +96,23 @@ class DataCleaner:
         columns: List[str],
         method: str = "iqr",
         threshold: float = 1.5,
+        *,
+        skipped_columns: Optional[List[str]] = None,
     ) -> pl.DataFrame:
         if method == "iqr":
             for col in columns:
-                q1 = df[col].quantile(0.25)
-                q3 = df[col].quantile(0.75)
+                valid = df[col].filter(df[col].is_finite())
+                q1 = valid.quantile(0.25)
+                q3 = valid.quantile(0.75)
+                if q1 is None or q3 is None:
+                    if skipped_columns is not None:
+                        skipped_columns.append(col)
+                    continue
                 iqr = q3 - q1
                 lower_bound = q1 - threshold * iqr
                 upper_bound = q3 + threshold * iqr
-                df = df.filter((pl.col(col) >= lower_bound) & (pl.col(col) <= upper_bound))
+                value = pl.col(col)
+                df = df.filter(value.is_null() | (value.is_finite() & value.is_between(lower_bound, upper_bound)))
         return df
 
     @staticmethod

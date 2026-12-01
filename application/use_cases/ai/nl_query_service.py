@@ -110,8 +110,8 @@ class NLQueryPlan(BaseModel):
 class NLQueryService:
     """NL → JSON plan → Polars → результат."""
 
-    def __init__(self, *, model_path: Optional[str] = None) -> None:
-        self.llm = LocalLLMClient(profile="sql", llama_model_path=model_path or None)
+    def __init__(self, *, model_path: Optional[str] = None, llm: LocalLLMClient | None = None) -> None:
+        self.llm = llm if llm is not None else LocalLLMClient(profile="sql", llama_model_path=model_path or None)
 
     async def query(
         self,
@@ -230,14 +230,21 @@ class NLQueryService:
         return plan
 
     def _execute_plan(self, df: pl.DataFrame, plan: NLQueryPlan) -> pl.DataFrame:
-        work = df
-        col_names = set(work.columns)
+        return self._execute_selected_rows(self._filter_plan_rows(df, plan), plan)
 
+    @staticmethod
+    def _filter_plan_rows(df: pl.DataFrame, plan: NLQueryPlan) -> pl.DataFrame:
+        work = df
         for flt in plan.filters:
-            if flt.column not in col_names:
+            if flt.column not in df.columns:
                 raise ValidationError(f"Unknown filter column: {flt.column}")
             work = _apply_filter(work, flt)
+        return work
 
+    @staticmethod
+    def _execute_selected_rows(df: pl.DataFrame, plan: NLQueryPlan) -> pl.DataFrame:
+        work = df
+        col_names = set(df.columns)
         if plan.aggregations or plan.group_by:
             for col in plan.group_by:
                 if col not in col_names:
