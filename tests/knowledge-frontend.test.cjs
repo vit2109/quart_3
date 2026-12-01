@@ -3,7 +3,7 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs/promises');
 const vm = require('node:vm');
 
-async function environment(api) {
+async function environment(api, uploadRole) {
   const out = { innerHTML: '' };
   const button = { disabled: false };
   let submit;
@@ -15,15 +15,45 @@ async function environment(api) {
     '#panel-knowledge': {}, '#knowledgeSearchForm': form,
     '#knowledgeSearchOutput': out, '#knowledgeSearchWithLlm': { checked: true },
   };
+  let submitUpload;
+  const uploadButton = { disabled: false };
+  const uploadStatus = { hidden: true };
+  if (uploadRole) {
+    elements["#knowledgeUploadStatus"] = uploadStatus;
+    elements["#knowledgeFileInput"] = { files: [{ name: "test.txt" }] };
+    elements["#knowledgeUploadForm"] = {
+      title: { value: "" }, description: { value: "" }, elements: { document_date: { value: "" } },
+      dataset: {}, querySelector: () => uploadButton,
+      addEventListener: (event, handler) => { if (event === "submit") submitUpload = handler; },
+    };
+  }
   const context = vm.createContext({
-    window: { __quart: { api, toast() {} } },
+    window: { __quart: { api, toast() {}, state: uploadRole ? { user: { role: uploadRole } } : {} } },
     document: { querySelector: s => elements[s] || null, querySelectorAll: () => [], addEventListener() {} },
-    FormData: class { get(key) { return { query: 'оплата', mode: 'hybrid', top_k: '6' }[key]; } },
+    FormData: class { append() {} get(key) { return { query: 'оплата', mode: 'hybrid', top_k: '6' }[key]; } },
     setTimeout: resolve => resolve(), console,
   });
   await vm.runInContext(await fs.readFile('static/js/knowledge.js', 'utf8'), context);
-  return { out, button, form, context, submit: () => submit({ preventDefault() {}, target: form }) };
+  return { out, button, form, context, submit: () => submit({ preventDefault() {}, target: form }),
+    uploadButton, uploadStatus,
+    submitUpload: () => submitUpload({ preventDefault() {}, target: elements["#knowledgeUploadForm"] }) };
 }
+
+test('upload explains required roles to readers and on a server 403', async () => {
+  let requests = 0;
+  const api = async () => { requests++; throw Object.assign(new Error("Forbidden"), { status: 403 }); };
+  const viewer = await environment(api, "viewer");
+  assert.equal(viewer.uploadButton.disabled, true);
+  assert.match(viewer.uploadStatus.textContent, /аналитика или администратора/);
+  await viewer.submitUpload();
+  assert.equal(requests, 0);
+
+  const analyst = await environment(api, "analyst");
+  await analyst.submitUpload();
+  assert.equal(requests, 1);
+  assert.equal(analyst.uploadStatus.hidden, false);
+  assert.match(analyst.uploadStatus.textContent, /аналитика или администратора/);
+});
 
 test('background search polls progress and renders preserved hits after model timeout', async () => {
   const calls = [];

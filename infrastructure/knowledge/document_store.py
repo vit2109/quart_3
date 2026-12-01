@@ -160,10 +160,9 @@ def save_document(
 
         next_id = f"doc_{uuid.uuid4().hex[:10]}"
         original_filename = Path(original_filename.replace("\\", "/")).name
-        safe_name = original_filename.replace(" ", "_")
-        if source_type == "dataset":
-            safe_name = str(Path(safe_name).with_suffix(".txt"))
-        stored = f"{next_id}_{safe_name}"
+        # A valid upload name can exceed filesystem limits once a prefix is added.
+        suffix = ".txt" if source_type == "dataset" else Path(original_filename).suffix.lower()
+        stored = f"{next_id}{suffix}"
         (_root() / stored).write_bytes(content)
         now = datetime.now(timezone.utc).isoformat()
         record = {

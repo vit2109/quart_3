@@ -131,3 +131,22 @@ def test_debug_requires_auth_and_demo_is_local(monkeypatch):
     assert local.get(url, headers={"Authorization": "Bearer invalid"}).status_code == 401
     remote = TestClient(app, client=("192.0.2.1", 1234))
     assert remote.get(url, headers={"X-Forwarded-For": "127.0.0.1"}).status_code == 401
+
+
+def test_knowledge_upload_requires_analyst(api_client, monkeypatch):
+    from unittest.mock import AsyncMock
+
+    from application.use_cases.jobs.job_service import JobService
+    from core.security import SecurityService
+
+    queue = AsyncMock(return_value={"id": "test-run", "status": "pending"})
+    monkeypatch.setattr(JobService, "submit", queue)
+    url = "/api/v1/knowledge/documents/upload?background=true"
+    for role, expected in (("viewer", 403), ("analyst", 200), ("admin", 200)):
+        token = SecurityService.create_access_token({"sub": "tester@example.com", "role": role})
+        response = api_client.post(url, files={"file": ("sample.txt", b"sample")},
+                                   headers={"Authorization": f"Bearer {token}"})
+        assert response.status_code == expected
+        if role == "viewer":
+            queue.assert_not_awaited()
+    assert queue.await_count == 2

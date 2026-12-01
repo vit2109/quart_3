@@ -446,9 +446,34 @@ function setupKnowledge() {
   $("#refreshKnowledgeModels")?.addEventListener("click", updateModelField);
   document.addEventListener("quart:models-ready", updateModelField);
 
-  $("#knowledgeUploadForm")?.addEventListener("submit", async (e) => {
+  const uploadForm = $("#knowledgeUploadForm");
+  const datasetForm = $("#knowledgeDatasetForm");
+  const uploadStatus = $("#knowledgeUploadStatus");
+  const restricted = () => q().state?.user?.role === "viewer";
+  const roleMessage = "Для добавления источников войдите под учётной записью аналитика или администратора.";
+  const showUploadStatus = (message) => {
+    if (!uploadStatus) return;
+    uploadStatus.textContent = message;
+    uploadStatus.hidden = !message;
+  };
+  const syncUploadAccess = () => {
+    const viewer = restricted();
+    const uploadButton = uploadForm?.querySelector('[type="submit"]');
+    const datasetButton = datasetForm?.querySelector('[type="submit"]');
+    if (uploadButton) uploadButton.disabled = viewer || uploadForm.dataset.busy === "true";
+    if (datasetButton) datasetButton.disabled = viewer;
+    showUploadStatus(viewer ? roleMessage : "");
+  };
+  document.addEventListener("quart:auth-changed", syncUploadAccess);
+  syncUploadAccess();
+
+  uploadForm?.addEventListener("submit", async (e) => {
     e.preventDefault();
     const form = e.target;
+    if (restricted()) {
+      showUploadStatus(roleMessage);
+      return;
+    }
     const file = $("#knowledgeFileInput").files?.[0];
     if (!file) {
       q().toast("Выберите файл", true);
@@ -456,12 +481,14 @@ function setupKnowledge() {
     }
     const submit = form.querySelector('[type="submit"]');
     if (submit.disabled) return;
+    showUploadStatus("");
     const body = new FormData();
     body.append("file", file);
     if (form.title.value.trim()) body.append("title", form.title.value.trim());
     if (form.description.value.trim()) body.append("description", form.description.value.trim());
     if (form.elements.document_date.value) body.append("document_date", form.elements.document_date.value);
     submit.disabled = true;
+    form.dataset.busy = "true";
     try {
       const { data } = await q().api("/knowledge/documents/upload?background=true", {
         method: "POST", body, timeoutMs: 600000,
@@ -470,14 +497,22 @@ function setupKnowledge() {
       form.reset();
       $("#knowledgeFileName").textContent = "Файл не выбран";
     } catch (err) {
-      q().toast(err.message, true);
+      const message = err.status === 403 ? roleMessage :
+        err.status === 401 ? "Войдите в систему, чтобы загрузить документ." : err.message;
+      showUploadStatus(message);
+      q().toast(message, true);
     } finally {
-      submit.disabled = false;
+      delete form.dataset.busy;
+      submit.disabled = restricted();
     }
   });
 
-  $("#knowledgeDatasetForm")?.addEventListener("submit", async (e) => {
+  datasetForm?.addEventListener("submit", async (e) => {
     e.preventDefault();
+    if (restricted()) {
+      showUploadStatus(roleMessage);
+      return;
+    }
     const datasetId = Number(q().state?.selectedDatasetId);
     if (!datasetId) {
       q().toast("Выберите активный набор в шапке", true);
